@@ -1,0 +1,10 @@
+{
+  "name": "llm-skills",
+  "description": "Skills for optimized LLM-assisted software engineering.",
+  "author": {
+    "name": "ZhengYuTay",
+    "url": "https://github.com/ZhengYuTay"
+  },
+  "homepage": "https://github.com/ZhengYuTay/llm-skills",
+  "repository": "https://github.com/ZhengYuTay/llm-skills"
+}
