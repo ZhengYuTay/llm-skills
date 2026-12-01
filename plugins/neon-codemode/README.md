@@ -8,7 +8,7 @@ A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `fu
   - **Read & structural slice:** `read(path, start|{start?,end?,noTests?}, end?)`, `readMany(paths, {noTests?})` (formatted `string`), `outline(path)` (symbol line map for Rust, TS/JS, C/C++, Go, Python), `readSymbol(path, name)` (exact symbol body)
   - **Search:** `glob(pattern)`, `grep(pattern, path?)` (string or `RegExp`, auto-literal `rg -F` fallback)
   - **Atomic mutation:** `write(path, content)`, `edit(path, targetOrRegex, replacement, { all? })` (with whitespace-mismatch & ±3-line context diagnostics), `await tx(() => { ... })` (atomic multi-file rollback on error)
-  - **Shell & background jobs:** `sh(cmd, { maxChars?, timeoutMs? })` (6 KB default, 30/70 head-tail), `shAsync(cmd, ...)` for `Promise.all` parallel checks, and cursor-based `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` (ring-buffered, cleaned up on exit)
+  - **Shell & background jobs:** `sh(cmd, { maxChars?, timeoutMs? })` and `shAsync(cmd, ...)` keep full untruncated output in JS memory (up to 4 MB unless `maxChars` is set) so `JSON.parse()`/filtering/`state` never break, while raw-formatting `[exit N]` and auto-bounding at the 9.8 KB MCP return boundary; plus cursor-based `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` (ring-buffered, cleaned up on exit)
   - **Session state & raw inputs:** `state` (bounded per-`cwd` persistent object; `state._last` holds last truncated full output), OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks (`inputs.<name>`)
   - **Runtime:** `Bun`, `fs`, `path`, `require`, `cwd`
 - **`hooks/session-start.ts` (`SessionStart` hook):** Injects a compact, cache-safe `[Workspace Map]` once at session start (full tracked file list for repos ≤65 files; directory counts + root files for monorepos; top-level listing for non-git directories).
@@ -61,4 +61,5 @@ Measured across a 4-task TypeScript/Bun suite (multi-file bugfix with noisy logs
 | Rules + `SessionStart` only (no MCP) | `195.7s` (-44%) | `14` | `13` | `68.9k` | `16.1k` |
 | `neon-codemode` v0.6.0 (2-trial avg) | `154.1s` (-56%, 2.25×) | `13.5` | `9.5` | `50.5k` (-62%) | `12.7k` (-36%) |
 | `neon-codemode` v0.7.0 (prod-hardened) | `156.7s` (-55%, 2.22×) | `13` | `9` | `57.9k` (-57%) | `12.2k` (-39%) |
-| **`neon-codemode` v0.8.0 (slice/state/bg/tx)** | **`148.8s` (-57%, 2.33×)** | **`14`** | **`10`** | **`81.4k`** | **`12.4k` (-37%)** |
+| `neon-codemode` v0.8.0 (slice/state/bg/tx) | `148.8s` (-57%, 2.33×) | `14` | `10` | `81.4k` | `12.4k` (-37%) |
+| **`neon-codemode` v0.8.2 (full in-JS `sh` + hot-reload)** | **`136.7s` (-61%, 2.54×)** | **`14`** | **`9`** | **`82.0k`** | **`13.4k` (-32%)** |

@@ -23,10 +23,11 @@ export interface HostContext {
 }
 
 const MAX_TOTAL_CHARS = 9800;
-const DEFAULT_SH_MAX_CHARS = 6000;
+const DEFAULT_SH_IN_MEMORY_MAX_CHARS = 4 * 1024 * 1024; // Full output in JS so JSON.parse / filter / state never break!
 const DEFAULT_SH_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const SCRIPT_DEADLINE_MS = 150_000; // Strictly below AGY's 180s MCP timeout
+const SH_RESULT_BRAND = Symbol("shResult");
 
 const MAX_STATE_CWDS = 12;
 const MAX_STATE_KEYS = 32;
@@ -354,8 +355,13 @@ function isGrepHitArray(v: unknown): v is Array<{ file: string; line: number; te
   );
 }
 
+function isShResult(v: unknown): v is { code: number; output: string } {
+  return typeof v === "object" && v !== null && Boolean((v as any)[SH_RESULT_BRAND]);
+}
+
 function compactFormat(v: unknown): string {
   if (typeof v === "string") return v;
+  if (isShResult(v)) return `[exit ${v.code}]\n${v.output}`;
   if (isGrepHitArray(v)) {
     return v.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n");
   }
@@ -368,7 +374,8 @@ function compactFormat(v: unknown): string {
 }
 
 function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS, cwdState?: Record<string, unknown>): string {
-  if (typeof ret === "string") return headTail(ret, budget, 0.4, true, cwdState);
+  if (typeof ret === "string") return headTail(ret, budget, 0.35, true, cwdState);
+  if (isShResult(ret)) return headTail(compactFormat(ret), budget, 0.25, true, cwdState);
   if (isGrepHitArray(ret)) return headTail(compactFormat(ret), budget, 0.4, true, cwdState);
   if (ret === null || typeof ret !== "object" || Array.isArray(ret)) {
     return headTail(compactFormat(ret), budget, 0.4, true, cwdState);
@@ -378,7 +385,7 @@ function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS, cwdState?: Re
   const sections = entries.map(([k, v]) => {
     const formatted = compactFormat(v);
     const text = formatted.includes("\n") ? `## ${k}\n${formatted}` : `## ${k}: ${formatted}`;
-    return { k, text };
+    return { k, text, isSh: isShResult(v) };
   });
 
   const full = sections.map((s) => s.text).join("\n\n");
@@ -406,7 +413,7 @@ function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS, cwdState?: Re
 
   const bounded = sections.map((s) => {
     const cap = caps.get(s.k) ?? 2000;
-    return s.text.length <= cap ? s.text : headTail(s.text, cap, 0.4, false);
+    return s.text.length <= cap ? s.text : headTail(s.text, cap, s.isSh ? 0.25 : 0.4, false);
   });
   return bounded.join("\n\n") + `\n\n[Full output saved to ${fullPath} & state._last]`;
 }
@@ -415,15 +422,22 @@ function buildShResult(
   code: number,
   stdoutRaw: string,
   stderrRaw: string,
-  maxC: number,
+  maxC: number | undefined,
   cwdState?: Record<string, unknown>
 ) {
   const combined = [stdoutRaw, stderrRaw].filter(Boolean).join("\n");
-  const out = headTail(combined, maxC, 0.3, true, cwdState);
+  // Keep full untruncated output in JS memory unless caller explicitly passes maxChars,
+  // so JSON.parse(sh(...).output), .filter(), and state storage never break on mid-cuts!
+  // Output returned/logged to the LLM is still strictly bounded at MAX_TOTAL_CHARS (9,800).
+  const limit = maxC ?? DEFAULT_SH_IN_MEMORY_MAX_CHARS;
+  const out = combined.length <= limit ? combined : headTail(combined, limit, 0.25, maxC !== undefined, cwdState);
+  const stdout = stdoutRaw.length <= limit ? stdoutRaw : headTail(stdoutRaw, limit, 0.25, false);
+  const stderr = stderrRaw.length <= limit ? stderrRaw : headTail(stderrRaw, limit, 0.25, false);
   const result: any = { code, output: out };
   Object.defineProperties(result, {
-    stdout: { value: headTail(stdoutRaw, maxC, 0.3, false), enumerable: false },
-    stderr: { value: headTail(stderrRaw, maxC, 0.3, false), enumerable: false },
+    [SH_RESULT_BRAND]: { value: true, enumerable: false },
+    stdout: { value: stdout, enumerable: false },
+    stderr: { value: stderr, enumerable: false },
     toString: { value: () => `[exit ${code}]\n${out}`, enumerable: false },
     // Non-enumerable string conveniences so `sh(...).trim()` / `res.slice(0, 500)` never throw TypeError
     trim: { value: () => out.trim(), enumerable: false },
@@ -773,7 +787,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       return hits;
     },
     sh(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
-      const maxC = opts?.maxChars ?? DEFAULT_SH_MAX_CHARS;
+      const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const r = spawnSync("sh", ["-c", command], {
         cwd,
@@ -786,7 +800,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       return buildShResult(timedOut ? 124 : (r.status ?? 1), r.stdout || "", errOut, maxC, cwdState);
     },
     async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
-      const maxC = opts?.maxChars ?? DEFAULT_SH_MAX_CHARS;
+      const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const proc = Bun.spawn(["sh", "-c", command], {
         cwd,
@@ -877,7 +891,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const job = host.bgJobs.get(id);
       if (!job) throw new Error(`bgRead(${id}): unknown job id`);
       const waitMs = Math.min(30_000, remainingMs(), Math.max(0, opts?.waitMs ?? 5000));
-      const maxC = opts?.maxChars ?? DEFAULT_SH_MAX_CHARS;
+      const maxC = opts?.maxChars ?? 6000;
 
       if (job.running && waitMs > 0) {
         const deadline = Date.now() + waitMs;

@@ -6,7 +6,7 @@ Use the `codemode` MCP tool `execute` directly (`mcp_neon-codemode_codemode_exec
 - **Read / slice:** `read(path, start|{start?,end?,noTests?}, end?)`, `readMany(paths, {noTests?})` -> formatted `string` (`=== path ===\n...`, NOT an object), `outline(path)` -> symbol line map, `readSymbol(path, name)` -> exact symbol body (use `outline`/`readSymbol`/`noTests` on large files instead of dumping 1,000+ lines)
 - **Search:** `glob(pattern)` -> sorted paths, `grep(pattern, path?)` -> `{ file, line, text }[]` (string or RegExp; auto-literal fallback)
 - **Mutate:** `write(path, content)`, `edit(path, targetOrRegex, replacement, { all? })` (errors show context), `await tx(() => { ... })` (atomic multi-file rollback on error)
-- **Shell:** `sh(cmd, { maxChars?, timeoutMs? })` (6 KB default), `shAsync(cmd, ...)` for `Promise.all`, `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` for cursor-based background jobs
+- **Shell:** `sh(cmd, { maxChars?, timeoutMs? })` (full output in JS for `JSON.parse`/filtering; auto-bounded on return), `shAsync(cmd, ...)` for `Promise.all`, `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` for cursor-based background jobs
 - **State & raw inputs:** `state` (per-`cwd` persistent memory across calls; `state._last` holds last truncated full output), `inputs` (raw heredocs at top of script: `// @input: body <<'EOF' ... EOF`)
 - **Runtime:** `Bun`, `fs`, `path`, `require`, `cwd` (`process.cwd()` is bound to `cwd`)
 
