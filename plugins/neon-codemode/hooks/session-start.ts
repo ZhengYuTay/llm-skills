@@ -24,8 +24,13 @@ const pkgPath = join(cwd, "package.json");
 if (existsSync(pkgPath)) {
   try {
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-    if (pkg.scripts) {
-      scriptsLine = "Scripts: " + Object.entries(pkg.scripts).map(([k, v]) => `${k}=\`${v}\``).join(", ");
+    if (pkg.scripts && typeof pkg.scripts === "object") {
+      scriptsLine =
+        "Scripts: " +
+        Object.entries(pkg.scripts)
+          .slice(0, 15)
+          .map(([k, v]) => `${k}=\`${String(v).replace(/\s+/g, " ").slice(0, 80)}\``)
+          .join(", ");
     }
   } catch {}
 }

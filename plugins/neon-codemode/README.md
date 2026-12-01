@@ -12,8 +12,15 @@ A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `fu
   - OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks (`inputs.<name>`)
   - `Bun`, `fs`, `path`, `require`, `cwd`
 - **`hooks/session-start.ts` (`SessionStart` hook):** Injects a compact, cache-safe `[Workspace Map]` once at session start (full tracked file list for repos ≤65 files; directory counts + root files for monorepos; top-level listing for non-git directories).
-- **`bin/bun-exec.sh`:** Portable bootstrapper that locates `bun` across common paths (`~/.bun/bin`, Homebrew, `/usr/local/bin`) and automatically installs Bun (lock-guarded, logging to `stderr` so MCP JSON-RPC `stdout` stays clean) if missing.
+- **`bin/bun-exec.sh`:** Hardened bootstrapper that locates `bun` across common paths (`~/.bun/bin`, Homebrew, `/usr/local/bin`). If missing, it downloads a **pinned** Bun release (`v1.4.5`) directly from GitHub Releases over HTTPS/TLS 1.2+, **verifies its hardcoded SHA-256 checksum** before extracting only the `bun` binary (never `curl | bash`), and keeps MCP JSON-RPC `stdout` clean. Set `NEON_CODEMODE_NO_AUTO_INSTALL=1` to forbid downloads entirely.
 - **`rules/AGENTS.md`:** Pins the `execute` MCP call signature (eliminating lazy schema-read turns) and encodes the 2-call recon → apply+verify workflow.
+
+## Security & Supply-Chain Guarantees
+
+- **Zero external npm dependencies:** Pure Bun/Node built-ins only (`no package.json`, `no node_modules`), fully auditable in ~450 lines of plain TypeScript + shell.
+- **No remote script execution:** Never runs `curl | bash`. Auto-install uses pinned GitHub release zips verified against hardcoded SHA-256 digests, staged inside user-private (`umask 077`) directories under `$HOME/.bun/`.
+- **Private spill files:** Truncated tool outputs saved to disk are written inside a per-UID `0700` directory with `0600` file permissions.
+- **Zero telemetry / zero background network calls:** `server.ts` and `hooks/session-start.ts` make no network requests of their own.
 
 ## Requirements
 

@@ -8,6 +8,15 @@ const MAX_TOTAL_CHARS = 9800;
 const DEFAULT_SH_MAX_CHARS = 6000;
 const DEFAULT_SH_TIMEOUT_MS = 60_000;
 
+function spillOutput(text: string): string {
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  const dir = path.join(tmpdir(), `neon-codemode-${uid}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const fullPath = path.join(dir, `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
+  fs.writeFileSync(fullPath, text, { encoding: "utf8", mode: 0o600 });
+  return fullPath;
+}
+
 function parseInputBlocks(source: string): { code: string; inputs: Record<string, string> } {
   const inputs: Record<string, string> = {};
   const lines = source.split("\n");
@@ -38,8 +47,7 @@ function headTail(text: string, maxChars: number, headRatio = 0.35, saveFull = t
   if (text.length <= maxChars) return text;
   let savedNote = "";
   if (saveFull) {
-    const fullPath = path.join(tmpdir(), `codemode-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.log`);
-    fs.writeFileSync(fullPath, text, "utf8");
+    const fullPath = spillOutput(text);
     savedNote = `; full output saved to ${fullPath}`;
   }
   const headN = Math.floor(maxChars * headRatio);
@@ -94,8 +102,7 @@ function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS): string {
   const full = sections.map((s) => s.text).join("\n\n");
   if (full.length <= budget) return full;
 
-  const fullPath = path.join(tmpdir(), `codemode-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.log`);
-  fs.writeFileSync(fullPath, full, "utf8");
+  const fullPath = spillOutput(full);
 
   const overhead = sections.length * 4 + 100;
   let remaining = Math.max(1000, budget - overhead);
@@ -450,7 +457,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "0.7.0" },
+            serverInfo: { name: "neon-codemode", version: "0.7.1" },
           },
         });
       } else if (method === "notifications/initialized") {
