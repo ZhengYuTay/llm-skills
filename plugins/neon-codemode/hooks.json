@@ -1,0 +1,11 @@
+{
+  "neon-session-orient": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bun ./hooks/session-start.ts",
+        "timeout": 5
+      }
+    ]
+  }
+}

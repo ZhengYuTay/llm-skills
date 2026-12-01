@@ -1,0 +1,11 @@
+{
+  "name": "neon-codemode",
+  "version": "0.6.0",
+  "description": "Code Mode MCP server, SessionStart workspace map hook, and 2-call execution protocol for Antigravity (AGY) & T3 Code.",
+  "author": {
+    "name": "ZhengYuTay",
+    "url": "https://github.com/ZhengYuTay"
+  },
+  "homepage": "https://github.com/ZhengYuTay/llm-skills",
+  "repository": "https://github.com/ZhengYuTay/llm-skills"
+}

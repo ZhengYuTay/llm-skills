@@ -1,6 +1,6 @@
 # llm-skills
 
-Skills for high-velocity, low-variance LLM software engineering.
+Skills and plugins for high-velocity, low-variance LLM software engineering.
 
 ## Skills
 
@@ -8,12 +8,29 @@ Skills for high-velocity, low-variance LLM software engineering.
 | :--- | :--- |
 | [`optimized-llm-dev`](skills/optimized-llm-dev/SKILL.md) | Optimize repositories, verification loops, worktree harnesses, and multi-agent workflows for LLM coding agents. |
 
+## Plugins
+
+| Plugin | Description |
+| :--- | :--- |
+| [`neon-codemode`](plugins/neon-codemode/README.md) | Local Bun Code Mode MCP server, `SessionStart` workspace map hook, and 2-call execution protocol for Antigravity (AGY) & T3 Code (~2.25× faster, -62% uncached input tokens). |
+
 ## Structure
 
 ```text
 llm-skills/
 ├── plugin.json
 ├── README.md
+├── plugins/
+│   └── neon-codemode/
+│       ├── plugin.json
+│       ├── mcp_config.json
+│       ├── hooks.json
+│       ├── server.ts
+│       ├── hooks/
+│       │   └── session-start.ts
+│       ├── rules/
+│       │   └── AGENTS.md
+│       └── README.md
 └── skills/
     └── optimized-llm-dev/
         ├── SKILL.md
@@ -25,7 +42,7 @@ llm-skills/
 
 ## Installation
 
-### Claude Code / Codex / Open Agent Skills
+### Skills (Claude Code / Codex / Open Agent Skills / Antigravity)
 
 Copy or symlink `skills/optimized-llm-dev` into your agent's skills directory:
 
@@ -39,3 +56,13 @@ Or via [`skills` CLI](https://github.com/vercel-labs/skills) once accessible to 
 ```bash
 npx skills add ZhengYuTay/llm-skills
 ```
+
+### Antigravity / T3 Code Plugins
+
+Install [`neon-codemode`](plugins/neon-codemode/README.md) (requires `bun` and `rg`):
+
+```bash
+agy plugin install ./plugins/neon-codemode
+```
+
+Or copy it directly into `~/.gemini/config/plugins/neon-codemode`.

@@ -1,0 +1,48 @@
+# neon-codemode
+
+A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `full_codemode`-style batching to AGY and T3 Code using only official customization surfaces (a local stdio MCP server, a `SessionStart` hook, and a lean `AGENTS.md` rule).
+
+## What's Included
+
+- **`server.ts` (`codemode` MCP server):** Single `execute` tool running async JS/TS in Bun with built-in `read`, `readMany`, `write`, `edit` (string or `RegExp`, with matching-line diagnostics), `glob`, `grep` (string or `RegExp` with literal fallback), tail-preserving `sh`, and OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks.
+- **`hooks/session-start.ts` (`SessionStart` hook):** Injects a compact, cache-safe `[Workspace Map]` once at session start (full tracked file list for repos ≤65 files; directory counts + root files for monorepos; top-level listing for non-git directories).
+- **`rules/AGENTS.md`:** Pins the `execute` MCP call signature (eliminating lazy schema-read turns) and encodes the 2-call recon → apply+verify workflow.
+
+## Requirements
+
+- [Bun](https://bun.sh/) (`bun` on `PATH`)
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` on `PATH`, used by `grep()`)
+
+## Installation
+
+### Antigravity CLI (`agy`) / T3 Code
+
+Clone this repository and install the plugin directly:
+
+```bash
+agy plugin install ./plugins/neon-codemode
+```
+
+Or copy/symlink it into your global Antigravity plugins directory (shared with T3 Code when symlinked):
+
+```bash
+cp -R plugins/neon-codemode ~/.gemini/config/plugins/neon-codemode
+```
+
+Verify installation:
+
+```bash
+agy plugin list
+```
+
+Toggle anytime with `agy plugin disable neon-codemode` / `agy plugin enable neon-codemode`.
+
+## Benchmark Summary (Gemini 4 Neon High)
+
+Measured across a 4-task TypeScript/Bun suite (multi-file bugfix with noisy logs, 13-site signature refactor, 2,500-line incident log + PII audit, and escaping-heavy Markdown/heredoc feature), 100% deterministic pass rate across all runs:
+
+| Variant | Wall-Clock (4 tasks) | LLM Turns | Tool Calls | Uncached Input | Output Tokens |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Stock AGY baseline | `347.1s` | `28` | `78` | `134.3k` | `19.8k` |
+| Rules + `SessionStart` only (no MCP) | `195.7s` (-44%) | `14` | `13` | `68.9k` | `16.1k` |
+| **`neon-codemode` v6 (2-trial avg)** | **`154.1s` (-56%, 2.25×)** | **`13.5`** | **`9.5`** | **`50.5k` (-62%)** | **`12.7k` (-36%)** |
