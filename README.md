@@ -26,6 +26,7 @@ llm-skills/
 │       ├── mcp_config.json
 │       ├── hooks.json
 │       ├── server.ts
+│       ├── runner.ts
 │       ├── bin/
 │       │   └── bun-exec.sh
 │       ├── hooks/

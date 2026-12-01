@@ -4,7 +4,7 @@ A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `fu
 
 ## What's Included
 
-- **`server.ts` (`codemode` MCP server):** Single `execute` tool running async JS/TS in Bun inside a shadow-safe `{ ... }` scope with `process.chdir(cwd)` bound per call and built-in:
+- **`server.ts` + `runner.ts` (`codemode` MCP server):** Thin MCP stdio host that hot-reloads local `./runner.ts` on `mtime` changes (eliminating stale-process errors across long-lived threads while keeping `state` and `bgJobs` alive). Runs async JS/TS in Bun inside a shadow-safe `{ ... }` scope with `process.chdir(cwd)`, a `150s` soft script deadline (below AGY's 180s MCP timeout), abort-safe `shAsync` pipe cleanup, and `30s` default `fetch` timeouts:
   - **Read & structural slice:** `read(path, start|{start?,end?,noTests?}, end?)`, `readMany(paths, {noTests?})` (formatted `string`), `outline(path)` (symbol line map for Rust, TS/JS, C/C++, Go, Python), `readSymbol(path, name)` (exact symbol body)
   - **Search:** `glob(pattern)`, `grep(pattern, path?)` (string or `RegExp`, auto-literal `rg -F` fallback)
   - **Atomic mutation:** `write(path, content)`, `edit(path, targetOrRegex, replacement, { all? })` (with whitespace-mismatch & ±3-line context diagnostics), `await tx(() => { ... })` (atomic multi-file rollback on error)
