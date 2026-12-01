@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "codemode": {
-      "command": "bun",
+      "command": "sh",
       "args": [
+        "./bin/bun-exec.sh",
         "run",
         "./server.ts"
       ]

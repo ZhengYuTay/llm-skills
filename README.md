@@ -26,6 +26,8 @@ llm-skills/
 │       ├── mcp_config.json
 │       ├── hooks.json
 │       ├── server.ts
+│       ├── bin/
+│       │   └── bun-exec.sh
 │       ├── hooks/
 │       │   └── session-start.ts
 │       ├── rules/
@@ -59,7 +61,7 @@ npx skills add ZhengYuTay/llm-skills
 
 ### Antigravity / T3 Code Plugins
 
-Install [`neon-codemode`](plugins/neon-codemode/README.md) (requires `bun` and `rg`):
+Install [`neon-codemode`](plugins/neon-codemode/README.md) (auto-installs `bun` if missing; uses `rg` for `grep()`):
 
 ```bash
 agy plugin install ./plugins/neon-codemode

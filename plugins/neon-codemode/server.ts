@@ -2,8 +2,11 @@ import * as fs from "fs";
 import * as path from "path";
 import { tmpdir } from "os";
 import { spawnSync } from "child_process";
+import { createRequire } from "module";
 
 const MAX_TOTAL_CHARS = 9800;
+const DEFAULT_SH_MAX_CHARS = 6000;
+const DEFAULT_SH_TIMEOUT_MS = 60_000;
 
 function parseInputBlocks(source: string): { code: string; inputs: Record<string, string> } {
   const inputs: Record<string, string> = {};
@@ -74,8 +77,6 @@ function compactFormat(v: unknown): string {
   return JSON.stringify(v, null, 2);
 }
 
-// Compact, unescaped section renderer.
-// Only shrinks oversized sections if the total rendered output actually exceeds MAX_TOTAL_CHARS!
 function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS): string {
   if (typeof ret === "string") return headTail(ret, budget, 0.4, true);
   if (isGrepHitArray(ret)) return headTail(compactFormat(ret), budget, 0.4, true);
@@ -121,6 +122,73 @@ function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS): string {
   return bounded.join("\n\n") + `\n\n[Full output saved to ${fullPath}]`;
 }
 
+function buildShResult(code: number, stdoutRaw: string, stderrRaw: string, maxC: number) {
+  const combined = [stdoutRaw, stderrRaw].filter(Boolean).join("\n");
+  const result: any = {
+    code,
+    output: headTail(combined, maxC, 0.3, true),
+  };
+  Object.defineProperties(result, {
+    stdout: { value: headTail(stdoutRaw, maxC, 0.3, false), enumerable: false },
+    stderr: { value: headTail(stderrRaw, maxC, 0.3, false), enumerable: false },
+  });
+  return result as { code: number; stdout: string; stderr: string; output: string };
+}
+
+function diagnoseMissingTarget(relPath: string, src: string, target: string): string {
+  const srcLines = src.split("\n");
+  const targetLines = target.split("\n");
+  const trimmedTarget = targetLines.map((l) => l.trim());
+
+  // 1. Check for whitespace-only mismatch (exact sequence of trimmed lines)
+  if (trimmedTarget.length > 0 && trimmedTarget.some((l) => l.length > 0)) {
+    for (let i = 0; i <= srcLines.length - trimmedTarget.length; i++) {
+      let ok = true;
+      for (let j = 0; j < trimmedTarget.length; j++) {
+        if (srcLines[i + j].trim() !== trimmedTarget[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const start = Math.max(0, i - 1);
+        const end = Math.min(srcLines.length, i + trimmedTarget.length + 1);
+        const snippet = srcLines
+          .slice(start, end)
+          .map((l, idx) => `  L${start + idx + 1}: ${l}`)
+          .join("\n");
+        return `edit(${relPath}): target not found (whitespace/indentation differs at L${i + 1}–L${i + trimmedTarget.length}):\n${snippet}`;
+      }
+    }
+  }
+
+  // 2. Otherwise search for the most distinctive non-trivial line in target and show ±3 lines of context
+  const candidates = trimmedTarget
+    .filter((l) => l.length >= 8 && !/^[\{\}\(\)\[\];,]+$/.test(l) && !/^#\[derive/.test(l))
+    .sort((a, b) => b.length - a.length);
+  const needle = (candidates[0] || trimmedTarget.find((l) => l.length > 0) || "").slice(0, 60);
+
+  if (needle) {
+    const matchIdxs: number[] = [];
+    for (let i = 0; i < srcLines.length && matchIdxs.length < 2; i++) {
+      if (srcLines[i].includes(needle)) matchIdxs.push(i);
+    }
+    if (matchIdxs.length > 0) {
+      const blocks = matchIdxs.map((idx) => {
+        const s = Math.max(0, idx - 3);
+        const e = Math.min(srcLines.length, idx + 4);
+        return srcLines
+          .slice(s, e)
+          .map((l, k) => `${s + k === idx ? ">" : " "} L${s + k + 1}: ${l}`)
+          .join("\n");
+      });
+      return `edit(${relPath}): target not found. Context near ${JSON.stringify(needle)}:\n${blocks.join("\n---\n")}`;
+    }
+  }
+
+  return `edit(${relPath}): target not found.`;
+}
+
 function resolveWorkspaceCwd(workdir?: string): string {
   if (workdir && workdir.trim()) return path.resolve(workdir);
   const cur = process.cwd();
@@ -140,10 +208,12 @@ async function runCode(rawCode: string, workdir?: string) {
     return { isError: true, text: `Error: ${e.message}` };
   }
 
+  const origCwd = process.cwd();
   const { code, inputs } = parseInputBlocks(rawCode);
   const logs: string[] = [];
   const changed = new Set<string>();
   const resolveSafe = (rel: string) => path.resolve(cwd, rel);
+  const userRequire = createRequire(path.join(cwd, "package.json"));
 
   const helpers = {
     cwd,
@@ -151,6 +221,7 @@ async function runCode(rawCode: string, workdir?: string) {
     fs,
     path,
     Bun,
+    require: userRequire,
     read(relPath: string, startLine?: number, endLine?: number): string {
       const content = fs.readFileSync(resolveSafe(relPath), "utf8");
       if (startLine === undefined && endLine === undefined) return content;
@@ -198,15 +269,7 @@ async function runCode(rawCode: string, workdir?: string) {
       const parts = src.split(target);
       const count = parts.length - 1;
       if (count === 0) {
-        const firstLine = target.split("\n")[0].trim().slice(0, 40);
-        const near = src
-          .split("\n")
-          .map((l, i) => ({ i: i + 1, l }))
-          .filter((x) => firstLine && x.l.includes(firstLine))
-          .slice(0, 5)
-          .map((x) => `  L${x.i}: ${x.l.trim()}`)
-          .join("\n");
-        throw new Error(`edit(${relPath}): target not found.${near ? `\nSimilar lines:\n${near}` : ""}`);
+        throw new Error(diagnoseMissingTarget(relPath, src, target));
       }
       if (count > 1 && !opts?.all) {
         const lines = src.split("\n");
@@ -266,27 +329,42 @@ async function runCode(rawCode: string, workdir?: string) {
       }
       return hits;
     },
-    sh(command: string, opts?: { maxChars?: number }): { code: number; stdout: string; stderr: string; output: string } {
-      const maxC = opts?.maxChars ?? 2400;
+    sh(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
+      const maxC = opts?.maxChars ?? DEFAULT_SH_MAX_CHARS;
       const r = spawnSync("sh", ["-c", command], {
         cwd,
         encoding: "utf8",
-        timeout: 60_000,
+        timeout: opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS,
         maxBuffer: 20 * 1024 * 1024,
       });
-      const stdoutRaw = r.stdout || "";
-      const stderrRaw = r.stderr || "";
-      const combined = [stdoutRaw, stderrRaw].filter(Boolean).join("\n");
-      // Keep stdout/stderr non-enumerable so returning `sh(...)` inside an object doesn't serialize the text twice!
-      const result: any = {
-        code: r.status ?? 1,
-        output: headTail(combined, maxC, 0.15, true),
-      };
-      Object.defineProperties(result, {
-        stdout: { value: headTail(stdoutRaw, maxC, 0.15, false), enumerable: false },
-        stderr: { value: headTail(stderrRaw, maxC, 0.15, false), enumerable: false },
+      return buildShResult(r.status ?? 1, r.stdout || "", r.stderr || "", maxC);
+    },
+    async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
+      const maxC = opts?.maxChars ?? DEFAULT_SH_MAX_CHARS;
+      const timeoutMs = opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS;
+      const proc = Bun.spawn(["sh", "-c", command], {
+        cwd,
+        stdout: "pipe",
+        stderr: "pipe",
       });
-      return result;
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          proc.kill();
+        } catch {}
+      }, timeoutMs);
+      try {
+        const [stdoutRaw, stderrRaw, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        const errSuffix = timedOut ? `${stderrRaw ? "\n" : ""}[timed out after ${timeoutMs}ms]` : "";
+        return buildShResult(timedOut ? 124 : exitCode, stdoutRaw, stderrRaw + errSuffix, maxC);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     console: {
       log: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
@@ -300,6 +378,8 @@ async function runCode(rawCode: string, workdir?: string) {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
   try {
+    // Bind process.cwd() to workspace cwd during serialized script execution so fs.* / Bun.file relative paths work!
+    process.chdir(cwd);
     const fn = new AsyncFunction(...keys, code);
     const ret = await fn(...vals);
     const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
@@ -318,6 +398,10 @@ async function runCode(rawCode: string, workdir?: string) {
     parts.push(`Error: ${err?.stack || err?.message || String(err)}`);
     if (changed.size > 0) parts.push(`[Changed files before error: ${[...changed].sort().join(", ")}]`);
     return { isError: true, text: headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true) };
+  } finally {
+    try {
+      process.chdir(origCwd);
+    } catch {}
   }
 }
 
@@ -328,9 +412,9 @@ function send(msg: Record<string, unknown>) {
 const TOOL_DEF = {
   name: "execute",
   description:
-    "Run a JS/TS script in Bun inside the workspace to batch file reads, grep/glob searches, edits, log parsing, and shell tests in one turn. " +
+    "Run a JS/TS script in Bun inside the workspace to batch file reads, grep/glob searches, edits, log parsing, and sync/parallel shell commands in one turn. " +
     "Always pass `cwd` (from `[Workspace Map]`). " +
-    "Globals: read(path,start?,end?), readMany(paths)->string, write(path,content), edit(path,targetOrRegex,replacement,{all?}), glob(pattern), grep(pattern,path?), sh(cmd,{maxChars?}), inputs (from `// @input: name <<'EOF'` blocks), fs, path, Bun, cwd.",
+    "Globals: read(path,start?,end?), readMany(paths)->string, write(path,content), edit(path,targetOrRegex,replacement,{all?}), glob(pattern), grep(pattern,path?), sh(cmd,{maxChars?,timeoutMs?}), shAsync(cmd,{maxChars?,timeoutMs?}) for Promise.all, inputs (from `// @input: name <<'EOF'` blocks), fs, path, Bun, require, cwd.",
   inputSchema: {
     type: "object",
     properties: {
@@ -366,7 +450,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "0.6.0" },
+            serverInfo: { name: "neon-codemode", version: "0.7.0" },
           },
         });
       } else if (method === "notifications/initialized") {

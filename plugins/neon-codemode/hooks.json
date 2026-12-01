@@ -3,8 +3,8 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "bun ./hooks/session-start.ts",
-        "timeout": 5
+        "command": "sh ./bin/bun-exec.sh ./hooks/session-start.ts",
+        "timeout": 30
       }
     ]
   }

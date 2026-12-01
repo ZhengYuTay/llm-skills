@@ -4,13 +4,20 @@ A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `fu
 
 ## What's Included
 
-- **`server.ts` (`codemode` MCP server):** Single `execute` tool running async JS/TS in Bun with built-in `read`, `readMany`, `write`, `edit` (string or `RegExp`, with matching-line diagnostics), `glob`, `grep` (string or `RegExp` with literal fallback), tail-preserving `sh`, and OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks.
+- **`server.ts` (`codemode` MCP server):** Single `execute` tool running async JS/TS in Bun with `process.chdir(cwd)` bound per call and built-in:
+  - `read(path, startLine?, endLine?)`, `readMany(paths)` (formatted `string`), `write(path, content)`
+  - `edit(path, targetOrRegex, replacement, { all? })` with whitespace-mismatch & ±3-line context diagnostics
+  - `glob(pattern)`, `grep(pattern, path?)` (string or `RegExp`, auto-literal `rg -F` fallback)
+  - `sh(cmd, { maxChars?, timeoutMs? })` (6 KB default, 30/70 head-tail) and `shAsync(cmd, ...)` for `Promise.all` parallel shell/SSH/API checks
+  - OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks (`inputs.<name>`)
+  - `Bun`, `fs`, `path`, `require`, `cwd`
 - **`hooks/session-start.ts` (`SessionStart` hook):** Injects a compact, cache-safe `[Workspace Map]` once at session start (full tracked file list for repos ≤65 files; directory counts + root files for monorepos; top-level listing for non-git directories).
+- **`bin/bun-exec.sh`:** Portable bootstrapper that locates `bun` across common paths (`~/.bun/bin`, Homebrew, `/usr/local/bin`) and automatically installs Bun (lock-guarded, logging to `stderr` so MCP JSON-RPC `stdout` stays clean) if missing.
 - **`rules/AGENTS.md`:** Pins the `execute` MCP call signature (eliminating lazy schema-read turns) and encodes the 2-call recon → apply+verify workflow.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) (`bun` on `PATH`)
+- `sh` and `curl` (auto-installs [Bun](https://bun.sh/) if missing)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` on `PATH`, used by `grep()`)
 
 ## Installation
@@ -45,4 +52,5 @@ Measured across a 4-task TypeScript/Bun suite (multi-file bugfix with noisy logs
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Stock AGY baseline | `347.1s` | `28` | `78` | `134.3k` | `19.8k` |
 | Rules + `SessionStart` only (no MCP) | `195.7s` (-44%) | `14` | `13` | `68.9k` | `16.1k` |
-| **`neon-codemode` v6 (2-trial avg)** | **`154.1s` (-56%, 2.25×)** | **`13.5`** | **`9.5`** | **`50.5k` (-62%)** | **`12.7k` (-36%)** |
+| `neon-codemode` v0.6.0 (2-trial avg) | `154.1s` (-56%, 2.25×) | `13.5` | `9.5` | `50.5k` (-62%) | `12.7k` (-36%) |
+| **`neon-codemode` v0.7.0 (prod-hardened)** | **`156.7s` (-55%, 2.22×)** | **`13`** | **`9`** | **`57.9k` (-57%)** | **`12.2k` (-39%)** |
