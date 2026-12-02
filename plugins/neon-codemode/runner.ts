@@ -1244,11 +1244,60 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       return { id, killed: true };
     },
-    console: {
-      log: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
-      error: (...a: unknown[]) => logs.push("[err] " + a.map((x) => compactFormat(x)).join(" ")),
-      warn: (...a: unknown[]) => logs.push("[warn] " + a.map((x) => compactFormat(x)).join(" ")),
-    },
+    console: (() => {
+      const timers = new Map<string, number>();
+      const counts = new Map<string, number>();
+      const fmtCell = (v: unknown) => {
+        if (v === undefined) return "";
+        if (v === null) return "null";
+        if (typeof v === "object") return safeJson(v);
+        return String(v);
+      };
+      const formatTable = (data: unknown, cols?: string[]) => {
+        if (Array.isArray(data) && data.length > 0 && data.every((r) => r && typeof r === "object" && !Array.isArray(r))) {
+          const keys = cols && cols.length > 0
+            ? cols
+            : [...new Set(data.flatMap((r) => Object.keys(r as Record<string, unknown>)))];
+          if (keys.length === 0) return compactFormat(data);
+          const header = keys.join(" | ");
+          const rows = data.map((r) => keys.map((k) => fmtCell((r as Record<string, unknown>)[k])).join(" | "));
+          return [header, ...rows].join("\n");
+        }
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          const entries = Object.entries(data as Record<string, unknown>);
+          if (entries.length > 0) {
+            return entries.map(([k, v]) => `${k} | ${fmtCell(v)}`).join("\n");
+          }
+        }
+        return compactFormat(data);
+      };
+      return {
+        log: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
+        info: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
+        debug: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
+        dir: (v: unknown) => logs.push(compactFormat(v)),
+        error: (...a: unknown[]) => logs.push("[err] " + a.map((x) => compactFormat(x)).join(" ")),
+        warn: (...a: unknown[]) => logs.push("[warn] " + a.map((x) => compactFormat(x)).join(" ")),
+        table: (data: unknown, cols?: string[]) => logs.push(formatTable(data, cols)),
+        assert: (cond: unknown, ...a: unknown[]) => {
+          if (!cond) logs.push("[assert] " + (a.length ? a.map((x) => compactFormat(x)).join(" ") : "Assertion failed"));
+        },
+        time: (label = "default") => { timers.set(String(label), performance.now()); },
+        timeEnd: (label = "default") => {
+          const k = String(label);
+          const t0 = timers.get(k);
+          timers.delete(k);
+          logs.push(t0 !== undefined ? `${k}: ${(performance.now() - t0).toFixed(1)}ms` : `Timer '${k}' does not exist`);
+        },
+        count: (label = "default") => {
+          const k = String(label);
+          const n = (counts.get(k) ?? 0) + 1;
+          counts.set(k, n);
+          logs.push(`${k}: ${n}`);
+        },
+        countReset: (label = "default") => { counts.delete(String(label)); },
+      };
+    })(),
   };
 
   const keys = Object.keys(helpers);
