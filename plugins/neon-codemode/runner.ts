@@ -359,18 +359,32 @@ function isShResult(v: unknown): v is { code: number; output: string } {
   return typeof v === "object" && v !== null && Boolean((v as any)[SH_RESULT_BRAND]);
 }
 
+function safeJson(v: unknown, indent?: number): string {
+  try {
+    const s = JSON.stringify(
+      v,
+      (_k, val) => (typeof val === "bigint" ? `${val}n` : val),
+      indent
+    );
+    return s === undefined ? String(v) : s;
+  } catch {
+    return String(v);
+  }
+}
+
 function compactFormat(v: unknown): string {
   if (typeof v === "string") return v;
+  if (v === undefined) return "undefined";
   if (isShResult(v)) return `[exit ${v.code}]\n${v.output}`;
   if (isGrepHitArray(v)) {
     return v.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n");
   }
   if (Array.isArray(v) && v.every((x) => x === null || typeof x !== "object")) {
-    return JSON.stringify(v);
+    return safeJson(v);
   }
-  const oneLine = JSON.stringify(v);
-  if (oneLine && oneLine.length <= 140) return oneLine;
-  return JSON.stringify(v, null, 2);
+  const oneLine = safeJson(v);
+  if (oneLine.length <= 140) return oneLine;
+  return safeJson(v, 2);
 }
 
 function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS, cwdState?: Record<string, unknown>): string {
