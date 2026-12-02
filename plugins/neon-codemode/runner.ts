@@ -686,12 +686,27 @@ function buildShResult(
     stdout: { value: stdout, enumerable: false },
     stderr: { value: stderr, enumerable: false },
     toString: { value: () => `[exit ${code}]\n${out}`, enumerable: false },
-    // Non-enumerable string conveniences so `sh(...).trim()` / `res.slice(0, 500)` never throw TypeError
+    // Non-enumerable string conveniences so `sh(...).trim()` / `res.indexOf("[")` / `res.slice(0, 500)` never throw TypeError
     trim: { value: () => out.trim(), enumerable: false },
+    trimStart: { value: () => out.trimStart(), enumerable: false },
+    trimEnd: { value: () => out.trimEnd(), enumerable: false },
     slice: { value: (s?: number, e?: number) => out.slice(s, e), enumerable: false },
+    substring: { value: (s: number, e?: number) => out.substring(s, e), enumerable: false },
     split: { value: (sep: string | RegExp, lim?: number) => out.split(sep as any, lim), enumerable: false },
     includes: { value: (sub: string, pos?: number) => out.includes(sub, pos), enumerable: false },
+    indexOf: { value: (sub: string, pos?: number) => out.indexOf(sub, pos), enumerable: false },
+    lastIndexOf: { value: (sub: string, pos?: number) => out.lastIndexOf(sub, pos), enumerable: false },
+    startsWith: { value: (sub: string, pos?: number) => out.startsWith(sub, pos), enumerable: false },
+    endsWith: { value: (sub: string, len?: number) => out.endsWith(sub, len), enumerable: false },
     match: { value: (re: string | RegExp) => out.match(re as any), enumerable: false },
+    matchAll: { value: (re: RegExp) => out.matchAll(re), enumerable: false },
+    search: { value: (re: string | RegExp) => out.search(re as any), enumerable: false },
+    replace: { value: (p: string | RegExp, r: any) => out.replace(p as any, r), enumerable: false },
+    replaceAll: { value: (p: string | RegExp, r: any) => out.replaceAll(p as any, r), enumerable: false },
+    toLowerCase: { value: () => out.toLowerCase(), enumerable: false },
+    toUpperCase: { value: () => out.toUpperCase(), enumerable: false },
+    charAt: { value: (i: number) => out.charAt(i), enumerable: false },
+    at: { value: (i: number) => out.at(i), enumerable: false },
   });
   return result as { code: number; stdout: string; stderr: string; output: string };
 }
@@ -729,25 +744,51 @@ function diagnoseMissingTarget(relPath: string, src: string, target: string): st
     .map((s) => s.slice(0, 60))
     .filter(Boolean);
 
-  for (const needle of needles) {
-    const matchIdxs: number[] = [];
-    for (let i = 0; i < srcLines.length && matchIdxs.length < 2; i++) {
-      if (srcLines[i].includes(needle)) matchIdxs.push(i);
-    }
-    if (matchIdxs.length > 0) {
-      const blocks = matchIdxs.map((idx) => {
+  const targetHint = (trimmedTarget.find((l) => l.length > 0) || target.trim()).slice(0, 70);
+  const formatBlocks = (matchIdxs: number[]) =>
+    matchIdxs
+      .map((idx) => {
         const s = Math.max(0, idx - 3);
         const e = Math.min(srcLines.length, idx + 4);
         return srcLines
           .slice(s, e)
           .map((l, k) => `${s + k === idx ? ">" : " "} L${s + k + 1}: ${l}`)
           .join("\n");
-      });
-      return `edit(${relPath}): target not found. Context near ${JSON.stringify(needle)}:\n${blocks.join("\n---\n")}`;
+      })
+      .join("\n---\n");
+
+  for (const needle of needles) {
+    const matchIdxs: number[] = [];
+    for (let i = 0; i < srcLines.length && matchIdxs.length < 2; i++) {
+      if (srcLines[i].includes(needle)) matchIdxs.push(i);
+    }
+    if (matchIdxs.length > 0) {
+      return `edit(${relPath}): target not found (target starts with ${JSON.stringify(targetHint)}). Context near ${JSON.stringify(needle)}:\n${formatBlocks(matchIdxs)}`;
     }
   }
 
-  return `edit(${relPath}): target not found.`;
+  // Token-level fallback for single-line / edited-line targets where the full line differs
+  const commonStop = new Set([
+    "return", "function", "struct", "import", "export", "public", "private",
+    "protected", "default", "static", "string", "number", "boolean", "Option",
+    "Result", "String", "extern", "unsafe", "module", "interface",
+  ]);
+  const tokens = [...new Set(target.match(/[A-Za-z_][A-Za-z0-9_]{5,}/g) || [])]
+    .filter((t) => !commonStop.has(t))
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+
+  for (const tok of tokens) {
+    const matchIdxs: number[] = [];
+    for (let i = 0; i < srcLines.length && matchIdxs.length < 2; i++) {
+      if (srcLines[i].includes(tok)) matchIdxs.push(i);
+    }
+    if (matchIdxs.length > 0) {
+      return `edit(${relPath}): target not found (target starts with ${JSON.stringify(targetHint)}). Context near token ${JSON.stringify(tok)}:\n${formatBlocks(matchIdxs)}`;
+    }
+  }
+
+  return `edit(${relPath}): target not found (target starts with ${JSON.stringify(targetHint)}).`;
 }
 
 function resolveWorkspaceCwd(workdir?: string): string {
