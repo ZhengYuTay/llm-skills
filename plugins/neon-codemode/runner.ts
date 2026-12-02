@@ -157,34 +157,264 @@ interface OutlineItem {
   isTest: boolean;
 }
 
-function stripStringsAndLineComments(line: string): string {
-  let out = "";
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quote) {
-      if (ch === "\\" && i + 1 < line.length) {
+const JS_REGEX_KEYWORDS = new Set([
+  "return", "throw", "case", "in", "of", "typeof", "void",
+  "delete", "yield", "await", "else", "do", "new",
+]);
+
+function stripLinesForBraces(lines: string[], ext: string): string[] {
+  const isRust = ext === ".rs";
+  const isGo = ext === ".go";
+  const isC = ext === ".c" || ext === ".h" || ext === ".cc" || ext === ".cpp" || ext === ".hpp";
+  const isJsTs = ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs";
+
+  const result: string[] = new Array(lines.length);
+  let blockCommentDepth = 0;
+  let rustRawHashes = -1;
+  let inGoRaw = false;
+  let inRustStr = false;
+  let inTemplate = false;
+  const templateBraceStack: number[] = [];
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
+    let out = "";
+    let quote: string | null = null;
+    let prevNonWs = "";
+    let prevWord = "";
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      const next = line[i + 1] ?? "";
+
+      if (blockCommentDepth > 0) {
+        if (isRust && ch === "/" && next === "*") {
+          blockCommentDepth++;
+          i++;
+        } else if (ch === "*" && next === "/") {
+          blockCommentDepth--;
+          i++;
+        }
+        continue;
+      }
+
+      if (rustRawHashes >= 0) {
+        if (ch === '"') {
+          let h = 0;
+          while (h < rustRawHashes && line[i + 1 + h] === "#") h++;
+          if (h === rustRawHashes) {
+            i += h;
+            rustRawHashes = -1;
+            prevNonWs = '"';
+            prevWord = "";
+          }
+        }
+        continue;
+      }
+
+      if (inRustStr) {
+        if (ch === "\\" && i + 1 < line.length) {
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          inRustStr = false;
+          prevNonWs = '"';
+          prevWord = "";
+        }
+        continue;
+      }
+
+      if (inGoRaw) {
+        if (ch === "`") {
+          inGoRaw = false;
+          prevNonWs = "`";
+          prevWord = "";
+        }
+        continue;
+      }
+
+      if (inTemplate) {
+        if (ch === "\\" && i + 1 < line.length) {
+          i++;
+          continue;
+        }
+        if (ch === "`") {
+          inTemplate = false;
+          prevNonWs = "`";
+          prevWord = "";
+          continue;
+        }
+        if (ch === "$" && next === "{") {
+          templateBraceStack.push(0);
+          inTemplate = false;
+          i++;
+          prevNonWs = "{";
+          prevWord = "";
+          continue;
+        }
+        continue;
+      }
+
+      if (quote) {
+        if (ch === "\\" && i + 1 < line.length) {
+          i++;
+          continue;
+        }
+        if (ch === quote) {
+          prevNonWs = quote;
+          prevWord = "";
+          quote = null;
+        }
+        continue;
+      }
+
+      // Line comment
+      if (ch === "/" && next === "/") break;
+
+      // Block comment start
+      if (ch === "/" && next === "*") {
+        blockCommentDepth = 1;
         i++;
         continue;
       }
-      if (ch === quote) quote = null;
-      continue;
+
+      // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+      if (isRust && (ch === "r" || ((ch === "b" || ch === "c") && next === "r"))) {
+        const prev = i > 0 ? line[i - 1] : "";
+        if (!/[A-Za-z0-9_]/.test(prev)) {
+          const rPos = ch === "r" ? i : i + 1;
+          let k = rPos + 1;
+          while (k < line.length && line[k] === "#") k++;
+          if (line[k] === '"') {
+            rustRawHashes = k - (rPos + 1);
+            i = k;
+            continue;
+          }
+        }
+      }
+
+      // Double-quoted strings
+      if (ch === '"') {
+        if (isRust) inRustStr = true;
+        else quote = '"';
+        continue;
+      }
+
+      // Single-quoted strings / chars / Rust lifetimes
+      if (ch === "'") {
+        if (isRust) {
+          const m = line
+            .slice(i)
+            .match(/^'(?:[^'\\]|\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'/);
+          if (m) {
+            i += m[0].length - 1;
+            prevNonWs = "'";
+            prevWord = "";
+          }
+          // Otherwise it's a Rust lifetime ('a, '_, 'static) — not a quote!
+          continue;
+        }
+        if (isC && i > 0 && /[0-9a-fA-F]/.test(line[i - 1]) && /[0-9a-fA-F]/.test(next)) {
+          // C++ digit separator (e.g. 1'000)
+          continue;
+        }
+        quote = "'";
+        continue;
+      }
+
+      // Backtick strings (Go raw / JS-TS template)
+      if (ch === "`") {
+        if (isGo) {
+          inGoRaw = true;
+          continue;
+        }
+        if (isJsTs) {
+          inTemplate = true;
+          continue;
+        }
+        quote = "`";
+        continue;
+      }
+
+      // JS/TS regex literals: /pattern/flags
+      if (isJsTs && ch === "/") {
+        const canStartRegex =
+          prevNonWs === "" ||
+          "([,{;:!?=+-*%^~<>&|".includes(prevNonWs) ||
+          (prevWord !== "" && JS_REGEX_KEYWORDS.has(prevWord));
+        if (canStartRegex) {
+          let j = i + 1;
+          let inClass = false;
+          let closed = false;
+          while (j < line.length) {
+            const rc = line[j];
+            if (rc === "\\" && j + 1 < line.length) {
+              j += 2;
+              continue;
+            }
+            if (rc === "[") inClass = true;
+            else if (rc === "]") inClass = false;
+            else if (rc === "/" && !inClass) {
+              closed = true;
+              break;
+            }
+            j++;
+          }
+          if (closed) {
+            i = j;
+            while (i + 1 < line.length && /[a-z]/i.test(line[i + 1])) i++;
+            prevNonWs = "/";
+            prevWord = "";
+            continue;
+          }
+        }
+      }
+
+      // Track braces inside JS/TS template ${...} without leaking them into outer block depth
+      if (templateBraceStack.length > 0) {
+        if (ch === "{") {
+          templateBraceStack[templateBraceStack.length - 1]++;
+          prevNonWs = "{";
+          prevWord = "";
+          continue;
+        }
+        if (ch === "}") {
+          const top = templateBraceStack[templateBraceStack.length - 1] - 1;
+          if (top < 0) {
+            templateBraceStack.pop();
+            inTemplate = true;
+          } else {
+            templateBraceStack[templateBraceStack.length - 1] = top;
+          }
+          prevNonWs = "}";
+          prevWord = "";
+          continue;
+        }
+      }
+
+      out += ch;
+      if (!/\s/.test(ch)) {
+        if (/[A-Za-z0-9_$]/.test(ch)) {
+          prevWord = /[A-Za-z0-9_$]/.test(prevNonWs) ? prevWord + ch : ch;
+        } else {
+          prevWord = "";
+        }
+        prevNonWs = ch;
+      }
     }
-    if (ch === "/" && line[i + 1] === "/") break;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-      continue;
-    }
-    out += ch;
+
+    result[lineIdx] = out;
   }
-  return out;
+
+  return result;
 }
 
-function findBlockEndBrace(lines: string[], startIdx: number): number {
+function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
   let depth = 0;
   let opened = false;
-  for (let i = startIdx; i < lines.length; i++) {
-    const clean = stripStringsAndLineComments(lines[i]);
+  for (let i = startIdx; i < cleanLines.length; i++) {
+    const clean = cleanLines[i];
     for (let j = 0; j < clean.length; j++) {
       if (clean[j] === "{") {
         depth++;
@@ -196,7 +426,7 @@ function findBlockEndBrace(lines: string[], startIdx: number): number {
     }
     if (!opened && clean.trimEnd().endsWith(";")) return i;
   }
-  return Math.min(lines.length - 1, startIdx + 1);
+  return Math.min(cleanLines.length - 1, startIdx + 1);
 }
 
 function parsePythonOutline(lines: string[]): OutlineItem[] {
@@ -232,6 +462,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   const isC = ext === ".c" || ext === ".h" || ext === ".cc" || ext === ".cpp" || ext === ".hpp";
   const isGo = ext === ".go";
 
+  const cleanLines = stripLinesForBraces(lines, ext);
   let depth = 0;
   let pendingCfgTest = false;
   let testBlockEnd = -1;
@@ -239,7 +470,8 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const trimmed = raw.trim();
-    const clean = stripStringsAndLineComments(raw);
+    const clean = cleanLines[i];
+    const hasCode = clean.trim().length > 0;
 
     if (isRust && /^#\[cfg\(test\)\]/.test(trimmed)) {
       pendingCfgTest = true;
@@ -248,7 +480,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
     let matchedName: string | null = null;
     const isTestDecl = pendingCfgTest || i <= testBlockEnd;
 
-    if (depth <= 1) {
+    if (depth <= 1 && hasCode) {
       if (isRust) {
         const m =
           trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/) ||
@@ -283,7 +515,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
     }
 
     if (matchedName) {
-      const endIdx = findBlockEndBrace(lines, i);
+      const endIdx = findBlockEndBrace(cleanLines, i);
       if (pendingCfgTest) {
         testBlockEnd = Math.max(testBlockEnd, endIdx);
         pendingCfgTest = false;
@@ -319,10 +551,11 @@ function stripTestsFromSource(relPath: string, content: string): string {
   const ext = path.extname(relPath).toLowerCase();
   const lines = content.split("\n");
   if (ext === ".rs") {
+    const cleanLines = stripLinesForBraces(lines, ext);
     const keep = new Array<boolean>(lines.length).fill(true);
     for (let i = 0; i < lines.length; i++) {
       if (/^\s*#\[cfg\(test\)\]/.test(lines[i])) {
-        const end = findBlockEndBrace(lines, i);
+        const end = findBlockEndBrace(cleanLines, i);
         for (let k = i; k <= end; k++) keep[k] = false;
         i = end;
       }
@@ -492,9 +725,11 @@ function diagnoseMissingTarget(relPath: string, src: string, target: string): st
   const candidates = trimmedTarget
     .filter((l) => l.length >= 8 && !/^[\{\}\(\)\[\];,]+$/.test(l) && !/^#\[derive/.test(l))
     .sort((a, b) => b.length - a.length);
-  const needle = (candidates[0] || trimmedTarget.find((l) => l.length > 0) || "").slice(0, 60);
+  const needles = (candidates.length > 0 ? candidates.slice(0, 6) : [trimmedTarget.find((l) => l.length > 0) || ""])
+    .map((s) => s.slice(0, 60))
+    .filter(Boolean);
 
-  if (needle) {
+  for (const needle of needles) {
     const matchIdxs: number[] = [];
     for (let i = 0; i < srcLines.length && matchIdxs.length < 2; i++) {
       if (srcLines[i].includes(needle)) matchIdxs.push(i);
@@ -667,8 +902,20 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const nonTest = matches.filter((it) => !it.isTest);
       if (nonTest.length > 0) matches = nonTest;
       if (matches.length === 0) {
-        const names = items.slice(0, 25).map((it) => it.name).join(", ");
-        throw new Error(`readSymbol(${relPath}, ${JSON.stringify(name)}): not found. Symbols: ${names}`);
+        const unique = [...new Set(items.map((it) => it.name))];
+        const tokens = name.toLowerCase().split(/[_\-\s.]+/).filter((t) => t.length >= 2);
+        const ranked = tokens.length > 0
+          ? [...unique].sort((a, b) => {
+              const al = a.toLowerCase();
+              const bl = b.toLowerCase();
+              const sa = tokens.reduce((s, t) => s + (al.includes(t) ? 1 : 0), 0);
+              const sb = tokens.reduce((s, t) => s + (bl.includes(t) ? 1 : 0), 0);
+              return sb - sa;
+            })
+          : unique;
+        const shown = ranked.slice(0, 25).join(", ");
+        const extra = ranked.length > 25 ? ` (+${ranked.length - 25} more)` : "";
+        throw new Error(`readSymbol(${relPath}, ${JSON.stringify(name)}): not found. Symbols: ${shown}${extra}`);
       }
       return matches
         .slice(0, 4)
