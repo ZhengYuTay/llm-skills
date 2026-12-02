@@ -685,7 +685,11 @@ function buildShResult(
     [SH_RESULT_BRAND]: { value: true, enumerable: false },
     stdout: { value: stdout, enumerable: false },
     stderr: { value: stderr, enumerable: false },
-    toString: { value: () => `[exit ${code}]\n${out}`, enumerable: false },
+    // Coerce to raw output inside JS expressions (JSON.parse(sh(...)), String(res), template literals);
+    // LLM-facing return values & console.log still format via compactFormat() as "[exit N]\n...".
+    toString: { value: () => out, enumerable: false },
+    valueOf: { value: () => out, enumerable: false },
+    [Symbol.toPrimitive]: { value: () => out, enumerable: false },
     // Non-enumerable string conveniences so `sh(...).trim()` / `res.indexOf("[")` / `res.slice(0, 500)` never throw TypeError
     trim: { value: () => out.trim(), enumerable: false },
     trimStart: { value: () => out.trimStart(), enumerable: false },
