@@ -725,7 +725,7 @@ function formatFinalOutput(
   const { sections, sep } = buildOutputSections(logs, ret);
   const bodyFull = sections.map((s) => s.text).join(sep);
   const full = [bodyFull, footer].filter(Boolean).join("\n\n") || "(ok)";
-  if (full.length <= budget) return full;
+  if (full.length <= budget && Buffer.byteLength(full, "utf8") <= budget) return full;
 
   const fullPath = spillOutput(full, cwdState);
   const spillNote = `[Full output saved to ${fullPath} & state._last]`;
@@ -738,7 +738,21 @@ function formatFinalOutput(
       : fairShareShrinkOnly(sections, bodyBudget, sep);
 
   const assembled = [boundedBody, tailParts].filter(Boolean).join("\n\n");
-  return assembled.length <= budget ? assembled : headTail(assembled, budget, 0.4, false);
+  const charBounded = assembled.length <= budget ? assembled : headTail(assembled, budget, 0.4, false);
+  return boundUtf8Bytes(charBounded, budget);
+}
+
+function boundUtf8Bytes(text: string, maxBytes: number): string {
+  let bytes = Buffer.byteLength(text, "utf8");
+  if (bytes <= maxBytes) return text;
+  let cur = text;
+  for (let pass = 0; pass < 3 && bytes > maxBytes; pass++) {
+    const ratio = maxBytes / bytes;
+    const nextChars = Math.max(400, Math.floor(cur.length * ratio) - 80);
+    cur = headTail(cur, nextChars, 0.4, false);
+    bytes = Buffer.byteLength(cur, "utf8");
+  }
+  return cur;
 }
 
 function buildShResult(
@@ -1302,11 +1316,12 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       if (startLine < 1 || startLine > lines.length + 1) {
         throw new Error(`splice(${relPath}): startLine ${startLine} out of range (1..${lines.length + 1})`);
       }
-      if (endLine < 0 || endLine > lines.length) {
+      const effEnd = hadTrailingNl && endLine === lines.length + 1 ? lines.length : endLine;
+      if (effEnd < 0 || effEnd > lines.length) {
         throw new Error(`splice(${relPath}): endLine ${endLine} out of range (0..${lines.length})`);
       }
-      const delCount = endLine >= startLine ? endLine - startLine + 1 : 0;
-      const sliceText = delCount > 0 ? lines.slice(startLine - 1, endLine).join("\n") : "";
+      const delCount = effEnd >= startLine ? effEnd - startLine + 1 : 0;
+      const sliceText = delCount > 0 ? lines.slice(startLine - 1, effEnd).join("\n") : "";
       if (expect !== undefined) {
         const ok = expect instanceof RegExp ? expect.test(sliceText) : sliceText.includes(expect);
         if (!ok) {
@@ -1719,7 +1734,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));
     parts.push(`Error: ${err?.stack || err?.message || String(err)}`);
     if (changed.size > 0) parts.push(`[Changed files before error: ${[...changed].sort().join(", ")}]`);
-    return { isError: true, text: headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState) };
+    return { isError: true, text: boundUtf8Bytes(headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState), MAX_TOTAL_CHARS) };
   } finally {
     if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     try {
