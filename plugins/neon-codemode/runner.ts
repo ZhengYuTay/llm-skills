@@ -412,19 +412,35 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
 
 function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
   let depth = 0;
+  let parenDepth = 0;
   let opened = false;
+  let afterArrow = false;
   for (let i = startIdx; i < cleanLines.length; i++) {
     const clean = cleanLines[i];
     for (let j = 0; j < clean.length; j++) {
-      if (clean[j] === "{") {
+      const ch = clean[j];
+      if (!opened && !afterArrow && parenDepth === 0 && ch === "=" && clean[j + 1] === ">") {
+        afterArrow = true;
+        j++;
+        continue;
+      }
+      if (!opened && !afterArrow && ch === "(") {
+        parenDepth++;
+      } else if (!opened && !afterArrow && ch === ")") {
+        if (parenDepth > 0) parenDepth--;
+      } else if (ch === "{") {
+        // Ignore braces inside parameter lists (destructured params, default objects, inline param types)
+        // before the block body has opened.
+        if (!opened && parenDepth > 0) continue;
         depth++;
         opened = true;
-      } else if (clean[j] === "}") {
-        depth--;
-        if (opened && depth <= 0) return i;
+      } else if (ch === "}") {
+        if (!opened && parenDepth > 0) continue;
+        if (opened) depth--;
       }
     }
-    if (!opened && clean.trimEnd().endsWith(";")) return i;
+    if (opened && depth <= 0) return i;
+    if (!opened && parenDepth === 0 && clean.trimEnd().endsWith(";")) return i;
   }
   return Math.min(cleanLines.length - 1, startIdx + 1);
 }
@@ -506,7 +522,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
         const m =
           trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/) ||
           (depth === 0
-            ? trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/)
+            ? trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\([^)]*\)(?:\s*:\s*[^=]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/)
             : trimmed.match(/^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/));
         if (m && !/^(if|for|while|switch|catch|constructor)\b/.test(m[1])) {
           matchedName = m[1];
