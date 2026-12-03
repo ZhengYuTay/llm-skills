@@ -59,7 +59,7 @@ const TOOL_DEF = {
   description:
     "Run a JS/TS script in Bun inside the workspace to batch file reads, symbol slicing, grep/glob, atomic edits, log parsing, and sync/parallel/background shell commands in one turn. " +
     "Always pass `cwd` (from `[Workspace Map]`). " +
-    "Globals: read(path,start|{start?,end?,noTests?},end?), readMany(paths,{noTests?})->string, outline(path)->string, readSymbol(path,name)->string, write(path,content), edit(path,targetOrRegex,replacement,{all?}), tx(fn) atomic rollback, glob(pattern), grep(pattern,path?), sh(cmd,{maxChars?,timeoutMs?}), shAsync(cmd,...), bg(cmd)/bgRead(id,{waitMs?})/bgKill(id), state (per-cwd persistent object, state._last holds last spilled output), inputs (`// @input: name <<'EOF'`), fetch (30s default timeout), fs, path, Bun, require, cwd.",
+    "Globals: read(path,start|{start?,end?,noTests?},end?), readMany(paths,{noTests?,maxLines?})->string (fair-share bounded), outline(path)->string, readSymbol(path,name)->string, write(path,content), edit(path,targetOrRegex,replacement,{all?}), splice(path,start,end,rep,expect?), tx(fn) atomic rollback, glob(pattern), grep(pattern,path?,{context?,filesOnly?,maxMatches?}), sh/shAsync(cmd,{stdin?,maxChars?,timeoutMs?,env?}) with .json()/.lines(), mapAsync(items,fn,conc?), bg/bgRead/bgKill, state (state._last, state._ret), inputs (`// @input: name <<'EOF'`), fetch (30s timeout), fs, path, Bun, require, cwd.",
   inputSchema: {
     type: "object",
     properties: {
@@ -95,7 +95,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "0.8.7" },
+            serverInfo: { name: "neon-codemode", version: "0.9.0" },
           },
         });
       } else if (method === "notifications/initialized") {

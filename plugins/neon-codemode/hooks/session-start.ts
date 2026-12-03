@@ -1,5 +1,5 @@
 import { readFileSync, existsSync, readdirSync } from "fs";
-import { join, dirname } from "path";
+import { join } from "path";
 import { spawnSync } from "child_process";
 
 const raw = readFileSync(0, "utf8");
@@ -7,31 +7,89 @@ const input = raw.trim() ? JSON.parse(raw) : {};
 const cwd = input.cwd || (input.workspacePaths && input.workspacePaths[0]) || process.cwd();
 
 function sh(cmd: string, args: string[]): string {
-  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: 3000 });
+  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: 2500 });
   return r.status === 0 ? (r.stdout || "").trim() : "";
 }
 
 let files = sh("git", ["ls-files"]).split("\n").filter(Boolean);
-let isGit = files.length > 0;
+const isGit = files.length > 0;
 if (!isGit) {
   try {
     files = readdirSync(cwd).filter((f) => !f.startsWith(".")).sort();
   } catch {}
 }
 
-let scriptsLine = "";
+// 1-line git context (branch, short HEAD, dirty count)
+let gitLine = "";
+if (isGit) {
+  const branch = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const sha = sh("git", ["rev-parse", "--short", "HEAD"]);
+  const statusOut = sh("git", ["status", "--porcelain"]);
+  const dirty = statusOut ? statusOut.split("\n").filter(Boolean).length : 0;
+  if (branch || sha) {
+    gitLine = `git=${branch}@${sha}${dirty > 0 ? ` (${dirty} dirty)` : " (clean)"}`;
+  }
+}
+
+// Polyglot project & command hints
+const projectHints: string[] = [];
+
 const pkgPath = join(cwd, "package.json");
 if (existsSync(pkgPath)) {
   try {
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
     if (pkg.scripts && typeof pkg.scripts === "object") {
-      scriptsLine =
+      projectHints.push(
         "Scripts: " +
-        Object.entries(pkg.scripts)
-          .slice(0, 15)
-          .map(([k, v]) => `${k}=\`${String(v).replace(/\s+/g, " ").slice(0, 80)}\``)
-          .join(", ");
+          Object.entries(pkg.scripts)
+            .slice(0, 15)
+            .map(([k, v]) => `${k}=\`${String(v).replace(/\s+/g, " ").slice(0, 80)}\``)
+            .join(", ")
+      );
     }
+  } catch {}
+}
+
+const cargoPath = join(cwd, "Cargo.toml");
+if (existsSync(cargoPath)) {
+  try {
+    const cargo = readFileSync(cargoPath, "utf8");
+    const membersM = cargo.match(/members\s*=\s*\[([\s\S]*?)\]/);
+    if (membersM) {
+      const members = [...membersM[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).slice(0, 15);
+      if (members.length) projectHints.push(`Rust workspace: ${members.join(", ")}`);
+    } else {
+      const nameM = cargo.match(/^\s*name\s*=\s*"([^"]+)"/m);
+      if (nameM) projectHints.push(`Rust crate: ${nameM[1]}`);
+    }
+  } catch {}
+}
+
+const goModPath = join(cwd, "go.mod");
+if (existsSync(goModPath)) {
+  try {
+    const modM = readFileSync(goModPath, "utf8").match(/^module\s+(\S+)/m);
+    if (modM) projectHints.push(`Go module: ${modM[1]}`);
+  } catch {}
+}
+
+const pyprojPath = join(cwd, "pyproject.toml");
+if (existsSync(pyprojPath)) {
+  try {
+    const py = readFileSync(pyprojPath, "utf8");
+    const nameM = py.match(/^\s*name\s*=\s*"([^"]+)"/m);
+    if (nameM) projectHints.push(`Python project: ${nameM[1]}`);
+  } catch {}
+}
+
+const makefilePath = join(cwd, "Makefile");
+if (existsSync(makefilePath) && projectHints.length < 3) {
+  try {
+    const targets = [...readFileSync(makefilePath, "utf8").matchAll(/^([A-Za-z0-9_.-]+):(?!=)/gm)]
+      .map((m) => m[1])
+      .filter((t) => !t.startsWith("."))
+      .slice(0, 12);
+    if (targets.length) projectHints.push(`Make targets: ${targets.join(", ")}`);
   } catch {}
 }
 
@@ -41,12 +99,11 @@ if (!isGit) {
 } else if (files.length <= 65) {
   mapLine = `Tracked files (${files.length}): ${files.join(", ")}`;
 } else {
-  // Compact directory tree summary for large repos / monorepos
   const rootFiles = files.filter((f) => !f.includes("/")).slice(0, 20);
   const dirCounts = new Map<string, number>();
   for (const f of files) {
-    if (!f.includes("/")) continue;
     const parts = f.split("/");
+    if (parts.length === 1) continue;
     const key = parts.length >= 3 ? `${parts[0]}/${parts[1]}` : parts[0];
     dirCounts.set(key, (dirCounts.get(key) || 0) + 1);
   }
@@ -63,7 +120,8 @@ if (!isGit) {
     .join("\n");
 }
 
-const summary = [`[Workspace Map] cwd=${cwd}`, scriptsLine, mapLine].filter(Boolean).join("\n");
+const header = `[Workspace Map] cwd=${cwd}${gitLine ? ` | ${gitLine}` : ""}`;
+const summary = [header, ...projectHints, mapLine].filter(Boolean).join("\n");
 
 process.stdout.write(
   JSON.stringify({

@@ -576,7 +576,15 @@ function stripTestsFromSource(relPath: string, content: string): string {
   return content;
 }
 
-function isGrepHitArray(v: unknown): v is Array<{ file: string; line: number; text: string }> {
+interface GrepHit {
+  file: string;
+  line: number;
+  text: string;
+  before?: string[];
+  after?: string[];
+}
+
+function isGrepHitArray(v: unknown): v is GrepHit[] {
   return (
     Array.isArray(v) &&
     v.length > 0 &&
@@ -610,7 +618,21 @@ function compactFormat(v: unknown): string {
   if (v === undefined) return "undefined";
   if (isShResult(v)) return `[exit ${v.code}]\n${v.output}`;
   if (isGrepHitArray(v)) {
-    return v.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n");
+    return v
+      .map((h) => {
+        if (!h.before?.length && !h.after?.length) return `${h.file}:${h.line}: ${h.text}`;
+        const out: string[] = [];
+        const bLen = h.before?.length ?? 0;
+        if (h.before) {
+          h.before.forEach((l, idx) => out.push(`${h.file}:${h.line - bLen + idx}- ${l}`));
+        }
+        out.push(`${h.file}:${h.line}: ${h.text}`);
+        if (h.after) {
+          h.after.forEach((l, idx) => out.push(`${h.file}:${h.line + 1 + idx}- ${l}`));
+        }
+        return out.join("\n");
+      })
+      .join("\n");
   }
   if (Array.isArray(v) && v.every((x) => x === null || typeof x !== "object")) {
     return safeJson(v);
@@ -620,49 +642,103 @@ function compactFormat(v: unknown): string {
   return safeJson(v, 2);
 }
 
-function formatReturnValue(ret: unknown, budget = MAX_TOTAL_CHARS, cwdState?: Record<string, unknown>): string {
-  if (typeof ret === "string") return headTail(ret, budget, 0.35, true, cwdState);
-  if (isShResult(ret)) return headTail(compactFormat(ret), budget, 0.25, true, cwdState);
-  if (isGrepHitArray(ret)) return headTail(compactFormat(ret), budget, 0.4, true, cwdState);
-  if (ret === null || typeof ret !== "object" || Array.isArray(ret)) {
-    return headTail(compactFormat(ret), budget, 0.4, true, cwdState);
+interface OutputSection {
+  text: string;
+  headRatio: number;
+}
+
+function splitMultiFileSections(text: string, headRatio = 0.45): OutputSection[] | null {
+  if (!text.includes("=== ")) return null;
+  const parts = text.split(/^(?==== [^\n]+ ===\s*$)/m).filter((p) => p.length > 0);
+  if (parts.length < 2) return null;
+  return parts.map((p) => ({ text: p.replace(/\n$/, ""), headRatio }));
+}
+
+function shrinkSection(text: string, cap: number, headRatio: number): string {
+  if (text.length <= cap) return text;
+  const sub = splitMultiFileSections(text, headRatio);
+  if (sub && sub.length >= 2) {
+    return fairShareShrinkOnly(sub, cap, "\n");
   }
+  return headTail(text, cap, headRatio, false);
+}
 
-  const entries = Object.entries(ret as Record<string, unknown>);
-  const sections = entries.map(([k, v]) => {
-    const formatted = compactFormat(v);
-    const text = formatted.includes("\n") ? `## ${k}\n${formatted}` : `## ${k}: ${formatted}`;
-    return { k, text, isSh: isShResult(v) };
-  });
-
-  const full = sections.map((s) => s.text).join("\n\n");
-  if (full.length <= budget) return full;
-
-  const fullPath = spillOutput(full, cwdState);
-
-  const overhead = sections.length * 4 + 110;
-  let remaining = Math.max(1000, budget - overhead);
-  const sorted = [...sections].sort((a, b) => a.text.length - b.text.length);
-  const caps = new Map<string, number>();
+function fairShareShrinkOnly(sections: OutputSection[], budget: number, sep: string): string {
+  const sepTotal = Math.max(0, sections.length - 1) * sep.length;
+  let remaining = Math.max(400, budget - sepTotal);
+  const indexed = sections.map((s, idx) => ({ idx, ...s }));
+  const sorted = [...indexed].sort((a, b) => a.text.length - b.text.length);
+  const caps = new Array<number>(sections.length);
 
   for (let i = 0; i < sorted.length; i++) {
     const leftCount = sorted.length - i;
-    const fairShare = Math.floor(remaining / leftCount);
+    const fairShare = Math.max(80, Math.floor(remaining / leftCount));
     const s = sorted[i];
     if (s.text.length <= fairShare) {
-      caps.set(s.k, s.text.length);
+      caps[s.idx] = s.text.length;
       remaining -= s.text.length;
     } else {
-      caps.set(s.k, fairShare);
+      caps[s.idx] = fairShare;
       remaining -= fairShare;
     }
   }
 
-  const bounded = sections.map((s) => {
-    const cap = caps.get(s.k) ?? 2000;
-    return s.text.length <= cap ? s.text : headTail(s.text, cap, s.isSh ? 0.25 : 0.4, false);
-  });
-  return bounded.join("\n\n") + `\n\n[Full output saved to ${fullPath} & state._last]`;
+  return sections
+    .map((s, idx) => shrinkSection(s.text, caps[idx], s.headRatio))
+    .join(sep);
+}
+
+function buildOutputSections(logs: string[], ret: unknown): { sections: OutputSection[]; sep: string } {
+  const sections: OutputSection[] = [];
+  for (const log of logs) {
+    const sub = splitMultiFileSections(log, 0.45);
+    if (sub) sections.push(...sub);
+    else sections.push({ text: log, headRatio: 0.4 });
+  }
+  if (ret !== undefined) {
+    if (typeof ret === "string") {
+      const sub = splitMultiFileSections(ret, 0.45);
+      if (sub) sections.push(...sub);
+      else sections.push({ text: ret, headRatio: 0.35 });
+    } else if (isShResult(ret)) {
+      sections.push({ text: compactFormat(ret), headRatio: 0.25 });
+    } else if (isGrepHitArray(ret) || ret === null || typeof ret !== "object" || Array.isArray(ret)) {
+      sections.push({ text: compactFormat(ret), headRatio: 0.4 });
+    } else {
+      for (const [k, v] of Object.entries(ret as Record<string, unknown>)) {
+        const formatted = compactFormat(v);
+        const text = formatted.includes("\n") ? `## ${k}\n${formatted}` : `## ${k}: ${formatted}`;
+        sections.push({ text, headRatio: isShResult(v) ? 0.25 : 0.4 });
+      }
+    }
+  }
+  return { sections, sep: "\n\n" };
+}
+
+function formatFinalOutput(
+  logs: string[],
+  ret: unknown,
+  footer: string,
+  budget = MAX_TOTAL_CHARS,
+  cwdState?: Record<string, unknown>
+): string {
+  const { sections, sep } = buildOutputSections(logs, ret);
+  const bodyFull = sections.map((s) => s.text).join(sep);
+  const full = [bodyFull, footer].filter(Boolean).join("\n\n") || "(ok)";
+  if (full.length <= budget) return full;
+
+  const fullPath = spillOutput(full, cwdState);
+  const spillNote = `[Full output saved to ${fullPath} & state._last]`;
+  const tailParts = [spillNote, footer].filter(Boolean).join("\n\n");
+  const bodyBudget = Math.max(800, budget - tailParts.length - 4);
+
+  const boundedBody =
+    sections.length === 1
+      ? shrinkSection(sections[0].text, bodyBudget, sections[0].headRatio)
+      : fairShareShrinkOnly(sections, bodyBudget, sep);
+
+  const assembled = [boundedBody, tailParts].filter(Boolean).join("\n\n");
+  return assembled.length <= budget ? assembled : headTail(assembled, budget, 0.4, false);
 }
 
 function buildShResult(
@@ -711,8 +787,47 @@ function buildShResult(
     toUpperCase: { value: () => out.toUpperCase(), enumerable: false },
     charAt: { value: (i: number) => out.charAt(i), enumerable: false },
     at: { value: (i: number) => out.at(i), enumerable: false },
+    lines: { value: () => out.split(/\r?\n/).filter((l) => l.length > 0), enumerable: false },
+    json: {
+      value: () => {
+        if (code !== 0) {
+          const detail = (stderrRaw || stdoutRaw).trim().slice(0, 400);
+          throw new Error(`sh.json(): command exited with code ${code}${detail ? `: ${detail}` : ""}`);
+        }
+        const trimmed = stdoutRaw.trim();
+        try {
+          return JSON.parse(trimmed);
+        } catch (firstErr: any) {
+          // Fallback: strip leading/trailing banner lines (e.g. SSH MOTD) before outer JSON object/array
+          const firstObj = trimmed.indexOf("{");
+          const firstArr = trimmed.indexOf("[");
+          const start =
+            firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+          if (start !== -1) {
+            const closeCh = trimmed[start] === "{" ? "}" : "]";
+            const end = trimmed.lastIndexOf(closeCh);
+            if (end > start) {
+              try {
+                return JSON.parse(trimmed.slice(start, end + 1));
+              } catch {}
+            }
+          }
+          throw new Error(
+            `sh.json(): invalid JSON (${firstErr?.message || String(firstErr)}). stdout: ${trimmed.slice(0, 260)}`
+          );
+        }
+      },
+      enumerable: false,
+    },
   });
-  return result as { code: number; stdout: string; stderr: string; output: string };
+  return result as {
+    code: number;
+    stdout: string;
+    stderr: string;
+    output: string;
+    json: () => any;
+    lines: () => string[];
+  };
 }
 
 function diagnoseMissingTarget(relPath: string, src: string, target: string): string {
@@ -793,6 +908,86 @@ function diagnoseMissingTarget(relPath: string, src: string, target: string): st
   }
 
   return `edit(${relPath}): target not found (target starts with ${JSON.stringify(targetHint)}).`;
+}
+
+const fileListCache = new Map<string, { ts: number; files: string[] }>();
+
+function getWorkspaceFiles(cwd: string): string[] {
+  const now = Date.now();
+  const cached = fileListCache.get(cwd);
+  if (cached && now - cached.ts < 5000) return cached.files;
+  let files: string[] = [];
+  const r = spawnSync("rg", ["--files"], { cwd, encoding: "utf8", timeout: 1500, maxBuffer: 5 * 1024 * 1024 });
+  if (r.status === 0 && r.stdout) {
+    files = r.stdout.split("\n").filter(Boolean).slice(0, 15000);
+  }
+  fileListCache.set(cwd, { ts: now, files });
+  if (fileListCache.size > 16) {
+    const oldest = fileListCache.keys().next().value;
+    if (oldest) fileListCache.delete(oldest);
+  }
+  return files;
+}
+
+function suggestMissingFile(cwd: string, relPath: string, abs: string): string {
+  const suggestions: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    const norm = p.startsWith(cwd + path.sep) ? path.relative(cwd, p) : p;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      suggestions.push(norm);
+    }
+  };
+
+  // 1. Module-directory equivalents (e.g. foo.rs -> foo/mod.rs, foo.ts -> foo/index.ts)
+  const ext = path.extname(abs);
+  const noExt = ext ? abs.slice(0, -ext.length) : abs;
+  for (const cand of ["mod.rs", "index.ts", "index.tsx", "index.js", "__init__.py"]) {
+    const p = path.join(noExt, cand);
+    if (fs.existsSync(p)) add(p);
+  }
+  if (fs.existsSync(noExt) && fs.statSync(noExt).isDirectory()) {
+    try {
+      for (const e of fs.readdirSync(noExt).slice(0, 5)) add(path.join(noExt, e));
+    } catch {}
+  }
+
+  // 2. Sibling files in parent directory matching stem
+  const dir = path.dirname(abs);
+  const base = path.basename(abs).toLowerCase();
+  const stem = path.basename(abs, ext).toLowerCase();
+  if (fs.existsSync(dir)) {
+    try {
+      const entries = fs.readdirSync(dir);
+      for (const e of entries) {
+        const el = e.toLowerCase();
+        if (el.includes(stem) || stem.includes(path.basename(el, path.extname(el)))) {
+          add(path.join(dir, e));
+        }
+      }
+      if (suggestions.length === 0) {
+        for (const e of entries.slice(0, 6)) add(path.join(dir, e));
+      }
+    } catch {}
+  }
+
+  // 3. Workspace-wide basename / stem matches via cached rg --files
+  if (suggestions.length < 6 && stem.length >= 3) {
+    const all = getWorkspaceFiles(cwd);
+    for (const f of all) {
+      const fb = path.basename(f).toLowerCase();
+      if (fb === base || fb.includes(stem)) {
+        add(f);
+        if (suggestions.length >= 8) break;
+      }
+    }
+  }
+
+  if (suggestions.length > 0) {
+    return `ENOENT: ${relPath} not found. Did you mean: ${suggestions.slice(0, 8).join(", ")}`;
+  }
+  return `ENOENT: no such file or directory, open '${abs}'`;
 }
 
 function resolveWorkspaceCwd(workdir?: string): string {
@@ -880,6 +1075,13 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     activeTxSnapshots.set(abs, fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : null);
   }
 
+  function readFileOrSuggest(relPath: string, abs: string): string {
+    if (!fs.existsSync(abs)) {
+      throw new Error(suggestMissingFile(cwd, relPath, abs));
+    }
+    return fs.readFileSync(abs, "utf8");
+  }
+
   const helpers = {
     cwd,
     state: cwdState,
@@ -894,7 +1096,20 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       startOrOpts?: number | { start?: number; end?: number; noTests?: boolean },
       endLine?: number
     ): string {
-      let content = fs.readFileSync(resolveSafe(relPath), "utf8");
+      const abs = resolveSafe(relPath);
+      if (!fs.existsSync(abs)) {
+        throw new Error(suggestMissingFile(cwd, relPath, abs));
+      }
+      if (fs.statSync(abs).isDirectory()) {
+        const entries = fs
+          .readdirSync(abs, { withFileTypes: true })
+          .map((d) => (d.isDirectory() ? d.name + "/" : d.name))
+          .sort();
+        const shown = entries.slice(0, 200);
+        const extra = entries.length > 200 ? `\n... (+${entries.length - 200} more)` : "";
+        return `Directory ${relPath} (${entries.length} entries):\n${shown.join("\n")}${extra}`;
+      }
+      let content = fs.readFileSync(abs, "utf8");
       let start: number | undefined;
       let end: number | undefined;
       let noTests = false;
@@ -916,17 +1131,23 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         .map((l, idx) => `${s + idx + 1}: ${l}`)
         .join("\n");
     },
-    readMany(relPaths: string[], opts?: { noTests?: boolean }): string {
+    readMany(relPaths: string[], opts?: { noTests?: boolean; maxLines?: number }): string {
       return relPaths
         .map((p) => {
-          let c = fs.readFileSync(resolveSafe(p), "utf8");
+          let c = readFileOrSuggest(p, resolveSafe(p));
           if (opts?.noTests) c = stripTestsFromSource(p, c);
+          if (opts?.maxLines && opts.maxLines > 0) {
+            const ls = c.split("\n");
+            if (ls.length > opts.maxLines) {
+              c = ls.slice(0, opts.maxLines).join("\n") + `\n// [... ${ls.length - opts.maxLines} more lines ...]`;
+            }
+          }
           return `=== ${p} ===\n${c}`;
         })
         .join("\n");
     },
     outline(relPath: string): string {
-      const content = fs.readFileSync(resolveSafe(relPath), "utf8");
+      const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const items = parseOutline(relPath, content);
       const totalLines = content.split("\n").length;
       if (items.length === 0) return `${relPath} (${totalLines} lines, no top-level symbols detected)`;
@@ -936,7 +1157,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       return `${relPath} (${totalLines} lines, ${items.length} symbols):\n${rows.join("\n")}`;
     },
     readSymbol(relPath: string, name: string): string {
-      const content = fs.readFileSync(resolveSafe(relPath), "utf8");
+      const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const lines = content.split("\n");
       const items = parseOutline(relPath, content);
       let matches = items.filter((it) => it.name === name);
@@ -988,7 +1209,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       opts?: { all?: boolean }
     ): string {
       const abs = resolveSafe(relPath);
-      const src = fs.readFileSync(abs, "utf8");
+      const src = readFileOrSuggest(relPath, abs);
       if (target instanceof RegExp) {
         const flags = opts?.all && !target.flags.includes("g") ? target.flags + "g" : target.flags;
         const re = new RegExp(target.source, flags);
@@ -1005,7 +1226,46 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       const parts = src.split(target);
       const count = parts.length - 1;
+      const repStr = typeof replacement === "function" ? replacement(target) : replacement;
       if (count === 0) {
+        // Safe unique whitespace/indentation-only auto-reindent fallback
+        const srcLines = src.split("\n");
+        const targetLines = target.split("\n");
+        const trimmedTarget = targetLines.map((l) => l.trim());
+        const firstNonEmpty = trimmedTarget.findIndex((l) => l.length > 0);
+        if (firstNonEmpty !== -1) {
+          const trimHits: number[] = [];
+          for (let i = 0; i <= srcLines.length - trimmedTarget.length; i++) {
+            let ok = true;
+            for (let j = 0; j < trimmedTarget.length; j++) {
+              if (srcLines[i + j].trim() !== trimmedTarget[j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) trimHits.push(i);
+          }
+          if (trimHits.length === 1) {
+            const startIdx = trimHits[0];
+            const tIndent = (targetLines[firstNonEmpty].match(/^[\t ]*/) || [""])[0];
+            const sIndent = (srcLines[startIdx + firstNonEmpty].match(/^[\t ]*/) || [""])[0];
+            const reindented = repStr.split("\n").map((line) => {
+              if (line.trim().length === 0) return "";
+              if (tIndent && line.startsWith(tIndent)) return sIndent + line.slice(tIndent.length);
+              if (!tIndent && sIndent) return sIndent + line;
+              return line;
+            });
+            snapshotBeforeMutate(abs);
+            srcLines.splice(startIdx, targetLines.length, ...reindented);
+            fs.writeFileSync(abs, srcLines.join("\n"), "utf8");
+            changed.add(path.relative(cwd, abs));
+            return `edited ${relPath} (1 replacement, auto-reindented L${startIdx + 1}-L${startIdx + targetLines.length})`;
+          }
+          if (trimHits.length > 1) {
+            const loc = trimHits.slice(0, 5).map((idx) => `  L${idx + 1}: ${srcLines[idx].trim()}`).join("\n");
+            throw new Error(`edit(${relPath}): whitespace-normalized target matched ${trimHits.length} times:\n${loc}`);
+          }
+        }
         throw new Error(diagnoseMissingTarget(relPath, src, target));
       }
       if (count > 1 && !opts?.all) {
@@ -1022,11 +1282,49 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         );
       }
       snapshotBeforeMutate(abs);
-      const repStr = typeof replacement === "function" ? replacement(target) : replacement;
-      const next = opts?.all ? parts.join(repStr) : src.replace(target, repStr);
+      // Avoid String.replace dollar-pattern expansion so literal replacement text is never corrupted
+      const next = opts?.all ? parts.join(repStr) : parts[0] + repStr + parts.slice(1).join(target);
       fs.writeFileSync(abs, next, "utf8");
       changed.add(path.relative(cwd, abs));
       return `edited ${relPath} (${opts?.all ? count : 1} replacement(s))`;
+    },
+    splice(
+      relPath: string,
+      startLine: number,
+      endLine: number,
+      replacement: string,
+      expect?: string | RegExp
+    ): string {
+      const abs = resolveSafe(relPath);
+      const src = readFileOrSuggest(relPath, abs);
+      const hadTrailingNl = src.endsWith("\n");
+      const lines = (hadTrailingNl ? src.slice(0, -1) : src).split("\n");
+      if (startLine < 1 || startLine > lines.length + 1) {
+        throw new Error(`splice(${relPath}): startLine ${startLine} out of range (1..${lines.length + 1})`);
+      }
+      if (endLine < 0 || endLine > lines.length) {
+        throw new Error(`splice(${relPath}): endLine ${endLine} out of range (0..${lines.length})`);
+      }
+      const delCount = endLine >= startLine ? endLine - startLine + 1 : 0;
+      const sliceText = delCount > 0 ? lines.slice(startLine - 1, endLine).join("\n") : "";
+      if (expect !== undefined) {
+        const ok = expect instanceof RegExp ? expect.test(sliceText) : sliceText.includes(expect);
+        if (!ok) {
+          const preview = lines
+            .slice(Math.max(0, startLine - 2), Math.min(lines.length, Math.max(endLine, startLine) + 1))
+            .map((l, idx) => `  L${Math.max(1, startLine - 1) + idx}: ${l}`)
+            .join("\n");
+          throw new Error(`splice(${relPath}, L${startLine}-L${endLine}): expect ${expect} did not match slice:\n${preview}`);
+        }
+      }
+      const repClean = replacement.endsWith("\n") ? replacement.slice(0, -1) : replacement;
+      const repLines = replacement === "" ? [] : repClean.split("\n");
+      snapshotBeforeMutate(abs);
+      lines.splice(startLine - 1, delCount, ...repLines);
+      const next = lines.join("\n") + (hadTrailingNl ? "\n" : "");
+      fs.writeFileSync(abs, next, "utf8");
+      changed.add(path.relative(cwd, abs));
+      return `spliced ${relPath} (L${startLine}-L${endLine} -> ${repLines.length} line(s))`;
     },
     async tx<T>(fn: () => T | Promise<T>): Promise<T> {
       if (activeTxSnapshots) throw new Error("Nested tx() is not supported.");
@@ -1062,37 +1360,88 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       return out.sort();
     },
-    grep(pattern: string | RegExp, relPath?: string): Array<{ file: string; line: number; text: string }> {
+    grep(
+      pattern: string | RegExp,
+      relPath?: string | { context?: number; filesOnly?: boolean; maxMatches?: number },
+      opts?: { context?: number; filesOnly?: boolean; maxMatches?: number }
+    ): any {
+      let targetPath: string | undefined;
+      let gOpts: { context?: number; filesOnly?: boolean; maxMatches?: number } | undefined = opts;
+      if (typeof relPath === "object" && relPath !== null) {
+        gOpts = relPath;
+      } else {
+        targetPath = relPath;
+      }
       const isRe = pattern instanceof RegExp;
       const pat = isRe ? pattern.source : String(pattern);
+      const timeout = Math.min(30_000, remainingMs());
+
+      if (gOpts?.filesOnly) {
+        const baseArgs = ["-l"];
+        if (isRe && pattern.ignoreCase) baseArgs.push("-i");
+        const runRg = (extra: string[]) => {
+          const args = [...baseArgs, ...extra, "--", pat];
+          if (targetPath) args.push(targetPath);
+          return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, maxBuffer: 10 * 1024 * 1024 });
+        };
+        let r = runRg([]);
+        if (r.status === 2 && !isRe) r = runRg(["-F"]);
+        const files = (r.stdout || "").split("\n").filter(Boolean).sort();
+        return gOpts.maxMatches ? files.slice(0, gOpts.maxMatches) : files;
+      }
+
+      const ctx = Math.max(0, Math.min(10, gOpts?.context ?? 0));
       const baseArgs = ["--json", "--no-heading", "-n"];
       if (isRe && pattern.ignoreCase) baseArgs.push("-i");
+      if (ctx > 0) baseArgs.push("-C", String(ctx));
       const runRg = (extra: string[]) => {
         const args = [...baseArgs, ...extra, "--", pat];
-        if (relPath) args.push(relPath);
-        return spawnSync("rg", args, { cwd, encoding: "utf8", timeout: Math.min(30_000, remainingMs()), maxBuffer: 10 * 1024 * 1024 });
+        if (targetPath) args.push(targetPath);
+        return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, maxBuffer: 10 * 1024 * 1024 });
       };
       let r = runRg([]);
       if (r.status === 2 && !isRe) {
         r = runRg(["-F"]);
       }
-      const hits: Array<{ file: string; line: number; text: string }> = [];
+      const hits: GrepHit[] = [];
+      let pendingBefore: Array<{ file: string; line: number; text: string }> = [];
       for (const line of (r.stdout || "").split("\n")) {
         if (!line.trim()) continue;
         try {
           const ev = JSON.parse(line);
-          if (ev.type === "match") {
-            hits.push({
-              file: ev.data.path.text,
-              line: ev.data.line_number,
-              text: ev.data.lines.text.replace(/\r?\n$/, ""),
-            });
+          if (ev.type === "context" && ctx > 0) {
+            const file = ev.data.path.text;
+            const ln = ev.data.line_number;
+            const txt = ev.data.lines.text.replace(/\r?\n$/, "");
+            const last = hits[hits.length - 1];
+            if (last && last.file === file && ln > last.line && ln <= last.line + ctx) {
+              if (!last.after) last.after = [];
+              last.after.push(txt);
+            } else {
+              pendingBefore.push({ file, line: ln, text: txt });
+            }
+          } else if (ev.type === "match") {
+            const file = ev.data.path.text;
+            const ln = ev.data.line_number;
+            const txt = ev.data.lines.text.replace(/\r?\n$/, "");
+            const hit: GrepHit = { file, line: ln, text: txt };
+            if (ctx > 0) {
+              const before = pendingBefore
+                .filter((b) => b.file === file && b.line < ln && b.line >= ln - ctx)
+                .map((b) => b.text);
+              if (before.length > 0) hit.before = before;
+              pendingBefore = [];
+            }
+            hits.push(hit);
+            if (gOpts?.maxMatches && hits.length >= gOpts.maxMatches) break;
+          } else if (ev.type === "end") {
+            pendingBefore = [];
           }
         } catch {}
       }
       return hits;
     },
-    sh(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
+    sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array; env?: Record<string, string> }) {
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const r = spawnSync("sh", ["-c", command], {
@@ -1100,18 +1449,28 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         encoding: "utf8",
         timeout: effTimeout,
         maxBuffer: 20 * 1024 * 1024,
+        input: opts?.stdin,
+        env: opts?.env ? { ...process.env, ...opts.env } : undefined,
       });
       const timedOut = r.error && (r.error as any).code === "ETIMEDOUT";
       const errOut = (r.stderr || "") + (timedOut ? `\n[sh timed out after ${effTimeout}ms; use run_command or bg()/bgRead() for long builds]` : "");
       return buildShResult(timedOut ? 124 : (r.status ?? 1), r.stdout || "", errOut, maxC, cwdState);
     },
-    async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number }) {
+    async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array; env?: Record<string, string> }) {
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
+      const stdinVal =
+        opts?.stdin === undefined
+          ? undefined
+          : typeof opts.stdin === "string"
+            ? new TextEncoder().encode(opts.stdin)
+            : opts.stdin;
       const proc = Bun.spawn(["sh", "-c", command], {
         cwd,
         stdout: "pipe",
         stderr: "pipe",
+        stdin: stdinVal,
+        env: opts?.env ? { ...process.env, ...opts.env } : undefined,
       });
       const ac = new AbortController();
       let timedOut = false;
@@ -1244,6 +1603,24 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       return { id, killed: true };
     },
+    async mapAsync<T, R>(
+      items: T[],
+      fn: (item: T, index: number) => Promise<R> | R,
+      concurrency = 8
+    ): Promise<R[]> {
+      const limit = Math.max(1, Math.min(64, Math.floor(concurrency)));
+      const out = new Array<R>(items.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (true) {
+          const i = cursor++;
+          if (i >= items.length) break;
+          out[i] = await fn(items[i], i);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+      return out;
+    },
     console: (() => {
       const timers = new Map<string, number>();
       const counts = new Map<string, number>();
@@ -1307,7 +1684,18 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     process.chdir(cwd);
-    const fn = new AsyncFunction(...keys, `{\n${code}\n}`);
+    let fn: (...args: unknown[]) => Promise<unknown>;
+    try {
+      fn = new AsyncFunction(...keys, `{\n${code}\n}`);
+    } catch (compileErr: any) {
+      const msg = String(compileErr?.message || compileErr);
+      if (/template literal|numeric escape in strict mode/i.test(msg)) {
+        throw new SyntaxError(
+          `${msg}\n[Tip: For bash parameter expansion, awk, or python escapes, put raw text in // @input: s <<'EOF' ... EOF and run sh("bash -s", { stdin: inputs.s }) or sh("python3 -", { stdin: inputs.s }).]`
+        );
+      }
+      throw compileErr;
+    }
     const ret = await Promise.race([
       fn(...vals),
       new Promise<never>((_, reject) => {
@@ -1321,17 +1709,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }, SCRIPT_DEADLINE_MS);
       }),
     ]);
+    if (ret !== undefined) cwdState._ret = ret;
     pruneCwdState(cwdState);
     const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
-    const logBlock = logs.join("\n");
-    const overhead = (logBlock ? logBlock.length + 2 : 0) + (footer ? footer.length + 2 : 0);
-    const retBudget = Math.max(2000, MAX_TOTAL_CHARS - overhead);
-    const parts: string[] = [];
-    if (logBlock) parts.push(logBlock);
-    if (ret !== undefined) parts.push(formatReturnValue(ret, retBudget, cwdState));
-    if (footer) parts.push(footer);
-    const text = parts.join("\n\n") || "(ok)";
-    return { isError: false, text: headTail(text, MAX_TOTAL_CHARS, 0.4, true, cwdState) };
+    const text = formatFinalOutput(logs, ret, footer, MAX_TOTAL_CHARS, cwdState);
+    return { isError: false, text };
   } catch (err: any) {
     const parts: string[] = [];
     if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));
