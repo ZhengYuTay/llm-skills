@@ -472,6 +472,43 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
   return items;
 }
 
+function isArrowDecl(cleanLines: string[], startIdx: number): boolean {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let sawOpen = false;
+  let afterClose = false;
+  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 25);
+  for (let i = startIdx; i <= maxIdx; i++) {
+    const clean = cleanLines[i];
+    const startCol = i === startIdx ? clean.indexOf("=") + 1 : 0;
+    if (i === startIdx && startCol === 0) return false;
+    for (let j = startCol; j < clean.length; j++) {
+      const ch = clean[j];
+      if (!afterClose) {
+        if (ch === "(") {
+          parenDepth++;
+          sawOpen = true;
+        } else if (ch === ")") {
+          if (parenDepth > 0) parenDepth--;
+          if (sawOpen && parenDepth === 0) afterClose = true;
+        } else if (!sawOpen && ch === "=" && clean[j + 1] === ">") {
+          return true;
+        }
+      } else {
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (parenDepth === 0 && braceDepth === 0) {
+          if (ch === "=" && clean[j + 1] === ">") return true;
+          if (ch === ";" || ch === "=") return false;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   const items: OutlineItem[] = [];
   const isRust = ext === ".rs";
@@ -519,11 +556,15 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
           matchedName = m[1];
         }
       } else {
-        const m =
+        let m =
           trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/) ||
           (depth === 0
-            ? trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\([^)]*\)(?:\s*:\s*[^=]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/)
+            ? null
             : trimmed.match(/^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/));
+        if (!m && depth === 0) {
+          const arrowCand = trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)/);
+          if (arrowCand && isArrowDecl(cleanLines, i)) m = arrowCand;
+        }
         if (m && !/^(if|for|while|switch|catch|constructor)\b/.test(m[1])) {
           matchedName = m[1];
         }
@@ -789,6 +830,9 @@ function buildShResult(
   const result: any = { code, output: out };
   Object.defineProperties(result, {
     [SH_RESULT_BRAND]: { value: true, enumerable: false },
+    exitCode: { value: code, enumerable: false },
+    status: { value: code, enumerable: false },
+    ok: { value: code === 0, enumerable: false },
     stdout: { value: stdout, enumerable: false },
     stderr: { value: stderr, enumerable: false },
     // Coerce to raw output inside JS expressions (JSON.parse(sh(...)), String(res), template literals);
@@ -852,6 +896,9 @@ function buildShResult(
   });
   return result as {
     code: number;
+    exitCode: number;
+    status: number;
+    ok: boolean;
     stdout: string;
     stderr: string;
     output: string;
