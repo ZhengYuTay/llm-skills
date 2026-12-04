@@ -1224,13 +1224,19 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         })
         .join("\n\n");
     },
-    write(relPath: string, content: string): string {
+    write(relPath: string, content: string | Uint8Array): string {
       const abs = resolveSafe(relPath);
       snapshotBeforeMutate(abs);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, content, "utf8");
+      const data = typeof content === "string" || ArrayBuffer.isView(content) ? content : String(content);
+      if (typeof data === "string") {
+        fs.writeFileSync(abs, data, "utf8");
+      } else {
+        fs.writeFileSync(abs, data as NodeJS.ArrayBufferView);
+      }
       changed.add(path.relative(cwd, abs));
-      return `wrote ${relPath} (${content.length} chars)`;
+      const sizeLabel = typeof data === "string" ? `${data.length} chars` : `${data.byteLength} bytes`;
+      return `wrote ${relPath} (${sizeLabel})`;
     },
     edit(
       relPath: string,
@@ -1254,13 +1260,15 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         changed.add(path.relative(cwd, abs));
         return `edited ${relPath} (${re.global ? matches.length : 1} replacement(s))`;
       }
-      const parts = src.split(target);
+      const targetStr = typeof target === "string" ? target : String(target);
+      const parts = src.split(targetStr);
       const count = parts.length - 1;
-      const repStr = typeof replacement === "function" ? replacement(target) : replacement;
+      const repRaw = typeof replacement === "function" ? replacement(targetStr) : replacement;
+      const repStr = typeof repRaw === "string" ? repRaw : String(repRaw);
       if (count === 0) {
         // Safe unique whitespace/indentation-only auto-reindent fallback
         const srcLines = src.split("\n");
-        const targetLines = target.split("\n");
+        const targetLines = targetStr.split("\n");
         const trimmedTarget = targetLines.map((l) => l.trim());
         const firstNonEmpty = trimmedTarget.findIndex((l) => l.length > 0);
         if (firstNonEmpty !== -1) {
@@ -1296,16 +1304,16 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             throw new Error(`edit(${relPath}): whitespace-normalized target matched ${trimHits.length} times:\n${loc}`);
           }
         }
-        throw new Error(diagnoseMissingTarget(relPath, src, target));
+        throw new Error(diagnoseMissingTarget(relPath, src, targetStr));
       }
       if (count > 1 && !opts?.all) {
         const lines = src.split("\n");
         const hits: string[] = [];
         let idx = 0;
-        while ((idx = src.indexOf(target, idx)) !== -1 && hits.length < 5) {
+        while ((idx = src.indexOf(targetStr, idx)) !== -1 && hits.length < 5) {
           const lineNo = src.slice(0, idx).split("\n").length;
           hits.push(`  L${lineNo}: ${(lines[lineNo - 1] || "").trim()}`);
-          idx += target.length;
+          idx += targetStr.length;
         }
         throw new Error(
           `edit(${relPath}): target matched ${count} times; pass { all: true } or narrow target:\n${hits.join("\n")}`
@@ -1313,7 +1321,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       snapshotBeforeMutate(abs);
       // Avoid String.replace dollar-pattern expansion so literal replacement text is never corrupted
-      const next = opts?.all ? parts.join(repStr) : parts[0] + repStr + parts.slice(1).join(target);
+      const next = opts?.all ? parts.join(repStr) : parts[0] + repStr + parts.slice(1).join(targetStr);
       fs.writeFileSync(abs, next, "utf8");
       changed.add(path.relative(cwd, abs));
       return `edited ${relPath} (${opts?.all ? count : 1} replacement(s))`;
@@ -1348,8 +1356,9 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           throw new Error(`splice(${relPath}, L${startLine}-L${endLine}): expect ${expect} did not match slice:\n${preview}`);
         }
       }
-      const repClean = replacement.endsWith("\n") ? replacement.slice(0, -1) : replacement;
-      const repLines = replacement === "" ? [] : repClean.split("\n");
+      const repText = typeof replacement === "string" ? replacement : String(replacement);
+      const repClean = repText.endsWith("\n") ? repText.slice(0, -1) : repText;
+      const repLines = repText === "" ? [] : repClean.split("\n");
       snapshotBeforeMutate(abs);
       lines.splice(startLine - 1, delCount, ...repLines);
       const next = lines.join("\n") + (hadTrailingNl ? "\n" : "");
@@ -1472,30 +1481,40 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
       return hits;
     },
-    sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array; env?: Record<string, string> }) {
+    sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
+      const rawStdin = opts?.stdin;
+      const inputVal =
+        rawStdin === undefined || rawStdin === null
+          ? undefined
+          : typeof rawStdin === "string" || ArrayBuffer.isView(rawStdin)
+            ? (rawStdin as string | NodeJS.ArrayBufferView)
+            : String(rawStdin);
       const r = spawnSync("sh", ["-c", command], {
         cwd,
         encoding: "utf8",
         timeout: effTimeout,
         maxBuffer: 20 * 1024 * 1024,
-        input: opts?.stdin,
+        input: inputVal,
         env: opts?.env ? { ...process.env, ...opts.env } : undefined,
       });
       const timedOut = r.error && (r.error as any).code === "ETIMEDOUT";
       const errOut = (r.stderr || "") + (timedOut ? `\n[sh timed out after ${effTimeout}ms; use run_command or bg()/bgRead() for long builds]` : "");
       return buildShResult(timedOut ? 124 : (r.status ?? 1), r.stdout || "", errOut, maxC, cwdState);
     },
-    async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array; env?: Record<string, string> }) {
+    async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
+      const rawStdin = opts?.stdin;
       const stdinVal =
-        opts?.stdin === undefined
+        rawStdin === undefined || rawStdin === null
           ? undefined
-          : typeof opts.stdin === "string"
-            ? new TextEncoder().encode(opts.stdin)
-            : opts.stdin;
+          : rawStdin instanceof Uint8Array
+            ? rawStdin
+            : ArrayBuffer.isView(rawStdin)
+              ? new Uint8Array(rawStdin.buffer, rawStdin.byteOffset, rawStdin.byteLength)
+              : new TextEncoder().encode(typeof rawStdin === "string" ? rawStdin : String(rawStdin));
       const proc = Bun.spawn(["sh", "-c", command], {
         cwd,
         stdout: "pipe",
