@@ -150,6 +150,7 @@ function headTail(
 
 interface OutlineItem {
   name: string;
+  owner?: string;
   sig: string;
   start: number;
   end: number;
@@ -531,29 +532,48 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
     }
 
     let matchedName: string | null = null;
+    let matchedOwner: string | undefined;
     const isTestDecl = pendingCfgTest || i <= testBlockEnd;
 
     if (depth <= 1 && hasCode) {
       if (isRust) {
         const m =
           trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/) ||
-          trimmed.match(/^(?:unsafe\s+)?(impl)(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s,]*?)(?:\s+for\s+([A-Za-z_][A-Za-z0-9_]*))?\s*(?:\{|where)/);
+          trimmed.match(/^(?:unsafe\s+)?(impl)(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s,]*?)(?:\s+for\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?)?\s*(?:\{|where)/);
         if (m) {
-          matchedName = m[1] === "impl" ? (m[3] || m[2]).trim().split(/[\s<]/)[0] : m[2];
+          matchedName =
+            m[1] === "impl"
+              ? ((m[3] || m[2]).trim().split(/[\s<]/)[0].split("::").pop() || "")
+              : m[2];
         }
       } else if (isGo) {
-        const m =
-          trimmed.match(/^func\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/) ||
-          trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/);
-        if (m) matchedName = m[1];
+        const methodM = trimmed.match(/^func\s+\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+        if (methodM) {
+          matchedOwner = methodM[1];
+          matchedName = methodM[2];
+        } else {
+          const m =
+            trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/) ||
+            trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/);
+          if (m) matchedName = m[1];
+        }
       } else if (isC) {
-        const m =
-          trimmed.match(/^(?:typedef\s+)?(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/) ||
-          (depth === 0
-            ? trimmed.match(/^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|struct\s+)*[A-Za-z_][A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/)
-            : null);
-        if (m && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
-          matchedName = m[1];
+        const cppQual =
+          depth === 0
+            ? trimmed.match(/^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|struct\s+|virtual\s+)*[A-Za-z_][A-Za-z0-9_*&:\s<>]+\b([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/)
+            : null;
+        if (cppQual && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
+          matchedOwner = cppQual[1];
+          matchedName = cppQual[2];
+        } else {
+          const m =
+            trimmed.match(/^(?:typedef\s+)?(?:struct|enum|union|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^\{]+)?\{/) ||
+            (depth === 0
+              ? trimmed.match(/^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|struct\s+)*[A-Za-z_][A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/)
+              : null);
+          if (m && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
+            matchedName = m[1];
+          }
         }
       } else {
         let m =
@@ -579,6 +599,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
       }
       items.push({
         name: matchedName,
+        ...(matchedOwner ? { owner: matchedOwner } : {}),
         sig: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         start: i + 1,
         end: endIdx + 1,
@@ -600,8 +621,16 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
 function parseOutline(relPath: string, content: string): OutlineItem[] {
   const ext = path.extname(relPath).toLowerCase();
   const lines = content.split("\n");
-  if (ext === ".py") return parsePythonOutline(lines);
-  return parseBraceOutline(lines, ext);
+  const items = ext === ".py" ? parsePythonOutline(lines) : parseBraceOutline(lines, ext);
+  let currentOwner: OutlineItem | null = null;
+  for (const it of items) {
+    if (it.indent === 0) {
+      currentOwner = it;
+    } else if (!it.owner && currentOwner && it.start > currentOwner.start && it.end <= currentOwner.end) {
+      it.owner = currentOwner.name;
+    }
+  }
+  return items;
 }
 
 function stripTestsFromSource(relPath: string, content: string): string {
@@ -1237,16 +1266,46 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const lines = content.split("\n");
       const items = parseOutline(relPath, content);
-      let matches = items.filter((it) => it.name === name);
-      if (matches.length === 0) {
-        const lower = name.toLowerCase();
-        matches = items.filter((it) => it.name.toLowerCase().includes(lower));
+      const ext = path.extname(relPath).toLowerCase();
+      const defaultSep = ext === ".rs" || ext === ".cpp" || ext === ".cc" || ext === ".hpp" || ext === ".h" ? "::" : ".";
+      const trimmedName = name.trim();
+      const qualParts = trimmedName.includes("::") || trimmedName.includes(".")
+        ? trimmedName.split(/::|\./)
+        : null;
+      const isQualified =
+        qualParts !== null &&
+        qualParts.length >= 2 &&
+        qualParts.every((p) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(p));
+      let matches: OutlineItem[];
+      if (isQualified && qualParts) {
+        const ownerQ = qualParts[qualParts.length - 2];
+        const memberQ = qualParts[qualParts.length - 1];
+        matches = items.filter((it) => it.owner === ownerQ && it.name === memberQ);
+        if (matches.length === 0) {
+          const oLow = ownerQ.toLowerCase();
+          const mLow = memberQ.toLowerCase();
+          matches = items.filter((it) => it.owner?.toLowerCase() === oLow && it.name.toLowerCase() === mLow);
+        }
+        if (matches.length === 0) {
+          const oLow = ownerQ.toLowerCase();
+          const mLow = memberQ.toLowerCase();
+          matches = items.filter(
+            (it) => it.owner !== undefined && it.owner.toLowerCase().includes(oLow) && it.name.toLowerCase().includes(mLow)
+          );
+        }
+      } else {
+        matches = items.filter((it) => it.name === trimmedName);
+        if (matches.length === 0) {
+          const lower = trimmedName.toLowerCase();
+          matches = items.filter((it) => it.name.toLowerCase().includes(lower));
+        }
       }
       const nonTest = matches.filter((it) => !it.isTest);
       if (nonTest.length > 0) matches = nonTest;
       if (matches.length === 0) {
-        const unique = [...new Set(items.map((it) => it.name))];
-        const tokens = name.toLowerCase().split(/[_\-\s.]+/).filter((t) => t.length >= 2);
+        const displayNames = items.map((it) => (isQualified && it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name));
+        const unique = [...new Set(displayNames)];
+        const tokens = trimmedName.toLowerCase().split(/[:_.\-\s]+/).filter((t) => t.length >= 2);
         const ranked = tokens.length > 0
           ? [...unique].sort((a, b) => {
               const al = a.toLowerCase();
@@ -1267,7 +1326,8 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             .slice(it.start - 1, it.end)
             .map((l, idx) => `${it.start + idx}: ${l}`)
             .join("\n");
-          return `=== ${relPath}:${it.start}-${it.end} (${it.name}) ===\n${body}`;
+          const label = it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name;
+          return `=== ${relPath}:${it.start}-${it.end} (${label}) ===\n${body}`;
         })
         .join("\n\n");
     },
