@@ -158,6 +158,8 @@ interface OutlineItem {
   isTest: boolean;
 }
 
+const TS_TRANSPILER = new Bun.Transpiler({ loader: "ts" });
+
 const JS_REGEX_KEYWORDS = new Set([
   "return", "throw", "case", "in", "of", "typeof", "void",
   "delete", "yield", "await", "else", "do", "new",
@@ -2183,17 +2185,37 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   try {
     process.chdir(cwd);
     let fn: (...args: unknown[]) => Promise<unknown>;
+    const execCode = rewriteDynamicImports(code);
     try {
-      const execCode = rewriteDynamicImports(code);
       fn = new AsyncFunction(...keys, `{\n${execCode}\n}`);
     } catch (compileErr: any) {
-      const msg = String(compileErr?.message || compileErr);
-      if (/template literal|numeric escape in strict mode/i.test(msg)) {
-        throw new SyntaxError(
-          `${msg}\n[Tip: For bash parameter expansion, awk, or python escapes, put raw text in // @input: s <<'EOF' ... EOF and run sh("bash -s", { stdin: inputs.s }) or sh("python3 -", { stdin: inputs.s }).]`
-        );
+      // Fallback: strip TypeScript syntax (type annotations, `as`, `interface`, `type`, `enum`, `!`) via Bun's built-in transpiler.
+      let compiledTs: ((...args: unknown[]) => Promise<unknown>) | null = null;
+      try {
+        const transpiled = TS_TRANSPILER.transformSync(`async function __codemode_entry_fn__() {\n${code}\n}`);
+        if (transpiled.includes("function __codemode_entry_fn__")) {
+          const tsExec = rewriteDynamicImports(transpiled);
+          compiledTs = new AsyncFunction(...keys, `${tsExec}\nreturn await __codemode_entry_fn__();`);
+        }
+      } catch {
+        compiledTs = null;
       }
-      throw compileErr;
+      if (compiledTs) {
+        fn = compiledTs;
+      } else {
+        const msg = String(compileErr?.message || compileErr);
+        if (/template literal|numeric escape in strict mode/i.test(msg)) {
+          throw new SyntaxError(
+            `${msg}\n[Tip: For bash parameter expansion, awk, or python escapes, put raw text in // @input: s <<'EOF' ... EOF and run sh("bash -s", { stdin: inputs.s }) or sh("python3 -", { stdin: inputs.s }).]`
+          );
+        }
+        if (/import call expects/i.test(msg)) {
+          throw new SyntaxError(
+            `${msg}\n[Tip: Use dynamic await import("./path") or require("./path") instead of static import statements.]`
+          );
+        }
+        throw compileErr;
+      }
     }
     const ret = await Promise.race([
       fn(...vals),
