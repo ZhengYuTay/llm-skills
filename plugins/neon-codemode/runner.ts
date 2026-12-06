@@ -414,13 +414,14 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
 function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
   let depth = 0;
   let parenDepth = 0;
+  let angleDepth = 0;
   let opened = false;
   let afterArrow = false;
   for (let i = startIdx; i < cleanLines.length; i++) {
     const clean = cleanLines[i];
     for (let j = 0; j < clean.length; j++) {
       const ch = clean[j];
-      if (!opened && !afterArrow && parenDepth === 0 && ch === "=" && clean[j + 1] === ">") {
+      if (!opened && !afterArrow && parenDepth === 0 && angleDepth === 0 && ch === "=" && clean[j + 1] === ">") {
         afterArrow = true;
         j++;
         continue;
@@ -429,19 +430,22 @@ function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
         parenDepth++;
       } else if (!opened && !afterArrow && ch === ")") {
         if (parenDepth > 0) parenDepth--;
+      } else if (!opened && !afterArrow && parenDepth === 0 && ch === "<") {
+        angleDepth++;
+      } else if (!opened && !afterArrow && parenDepth === 0 && ch === ">" && clean[j - 1] !== "-" && clean[j - 1] !== "=") {
+        if (angleDepth > 0) angleDepth--;
       } else if (ch === "{") {
-        // Ignore braces inside parameter lists (destructured params, default objects, inline param types)
-        // before the block body has opened.
-        if (!opened && parenDepth > 0) continue;
+        // Ignore braces inside parameter lists or generic type arguments before the block body opens.
+        if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
         depth++;
         opened = true;
       } else if (ch === "}") {
-        if (!opened && parenDepth > 0) continue;
+        if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
         if (opened) depth--;
       }
     }
     if (opened && depth <= 0) return i;
-    if (!opened && parenDepth === 0 && clean.trimEnd().endsWith(";")) return i;
+    if (!opened && parenDepth === 0 && angleDepth === 0 && clean.trimEnd().endsWith(";")) return i;
   }
   return Math.min(cleanLines.length - 1, startIdx + 1);
 }
@@ -504,6 +508,83 @@ function isArrowDecl(cleanLines: string[], startIdx: number): boolean {
           if (ch === "=" && clean[j + 1] === ">") return true;
           if (ch === ";" || ch === "=") return false;
         }
+      }
+    }
+  }
+  return false;
+}
+
+function isClassMethodDecl(cleanLines: string[], startIdx: number, startCol: number): boolean {
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let sawParen = false;
+  let afterParen = false;
+  let sawReturnColon = false;
+  let prevNonWs = "";
+  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 25);
+  for (let i = startIdx; i <= maxIdx; i++) {
+    const clean = cleanLines[i];
+    const col0 = i === startIdx ? startCol : 0;
+    for (let j = col0; j < clean.length; j++) {
+      const ch = clean[j];
+      if (!sawParen) {
+        if (ch === "<") {
+          angleDepth++;
+        } else if (ch === ">" && clean[j - 1] !== "-" && clean[j - 1] !== "=") {
+          if (angleDepth > 0) angleDepth--;
+          else return false;
+        } else if (angleDepth === 0) {
+          if (ch === "(") {
+            sawParen = true;
+            parenDepth = 1;
+          } else if (!/\s/.test(ch)) {
+            return false;
+          }
+        }
+      } else if (!afterParen) {
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") {
+          parenDepth--;
+          if (parenDepth === 0) afterParen = true;
+        }
+      } else {
+        if (!sawReturnColon) {
+          if (/\s/.test(ch)) continue;
+          if (ch === "{") return true;
+          if (ch === ":") {
+            sawReturnColon = true;
+            prevNonWs = ":";
+            continue;
+          }
+          return false;
+        }
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") {
+          if (parenDepth > 0) parenDepth--;
+          else return false;
+        } else if (ch === "<" && parenDepth === 0) {
+          angleDepth++;
+        } else if (ch === ">" && parenDepth === 0 && clean[j - 1] !== "-" && clean[j - 1] !== "=") {
+          if (angleDepth > 0) angleDepth--;
+          else return false;
+        } else if (ch === "{") {
+          if (parenDepth > 0 || angleDepth > 0) {
+            // inline object type inside generic/paren type args
+          } else if (braceDepth > 0 || prevNonWs === ":" || prevNonWs === "|" || prevNonWs === "&") {
+            braceDepth++;
+          } else {
+            return true;
+          }
+        } else if (ch === "}") {
+          if (parenDepth === 0 && angleDepth === 0) {
+            if (braceDepth > 0) braceDepth--;
+            else return false;
+          }
+        } else if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
+          if (ch === ";" || (ch === "=" && clean[j + 1] !== ">")) return false;
+        }
+        if (!/\s/.test(ch)) prevNonWs = ch;
       }
     }
   }
@@ -580,7 +661,17 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
           trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/) ||
           (depth === 0
             ? null
-            : trimmed.match(/^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/));
+            : trimmed.match(/^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/));
+        if (!m && depth === 1) {
+          const methodCand = clean.match(/^\s*(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=<|\()/);
+          if (
+            methodCand &&
+            !/^(if|for|while|switch|catch|constructor|return|throw|new|await|typeof|delete|super)\b/.test(methodCand[1]) &&
+            isClassMethodDecl(cleanLines, i, methodCand[0].length)
+          ) {
+            m = methodCand;
+          }
+        }
         if (!m && depth === 0) {
           const arrowCand = trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)/);
           if (arrowCand && isArrowDecl(cleanLines, i)) m = arrowCand;
@@ -1147,6 +1238,237 @@ async function readStreamUntilAbort(
   return out;
 }
 
+function rewriteDynamicImports(code: string): string {
+  if (!code.includes("import")) return code;
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let inTemplate = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  const templateBraceStack: number[] = [];
+  let prevNonWs = "";
+  let prevWord = "";
+
+  const isIdentStart = (c: string) => /[A-Za-z_$]/.test(c);
+  const isIdentPart = (c: string) => /[A-Za-z0-9_$]/.test(c);
+
+  const isDynamicImportCallAt = (openParenIdx: number): boolean => {
+    let p = openParenIdx + 1;
+    let pDepth = 1;
+    let hasArg = false;
+    let q: string | null = null;
+    while (p < code.length && pDepth > 0) {
+      const c = code[p];
+      if (q) {
+        if (c === "\\" && p + 1 < code.length) p += 2;
+        else {
+          if (c === q) q = null;
+          p++;
+        }
+        continue;
+      }
+      if (c === "'" || c === '"' || c === "`") {
+        q = c;
+        hasArg = true;
+        p++;
+        continue;
+      }
+      if (c === "/" && code[p + 1] === "/") {
+        while (p < code.length && code[p] !== "\n") p++;
+        continue;
+      }
+      if (c === "/" && code[p + 1] === "*") {
+        p += 2;
+        while (p < code.length && !(code[p] === "*" && code[p + 1] === "/")) p++;
+        p += 2;
+        continue;
+      }
+      if (c === "(") {
+        pDepth++;
+        hasArg = true;
+      } else if (c === ")") {
+        pDepth--;
+      } else if (!/\s/.test(c)) {
+        hasArg = true;
+      }
+      p++;
+    }
+    if (pDepth !== 0 || !hasArg) return false;
+    while (p < code.length && /\s/.test(code[p])) p++;
+    // Method definition like `{ import(x) { ... } }` has `{` right after `)`
+    return code[p] !== "{";
+  };
+
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1] || "";
+
+    if (inLineComment) {
+      out += ch;
+      if (ch === "\n") inLineComment = false;
+      i++;
+      continue;
+    }
+    if (inBlockComment) {
+      out += ch;
+      if (ch === "*" && next === "/") {
+        out += "/";
+        inBlockComment = false;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (inRegex) {
+      out += ch;
+      if (ch === "\\" && i + 1 < code.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "[") inRegexClass = true;
+      else if (ch === "]") inRegexClass = false;
+      else if (ch === "/" && !inRegexClass) {
+        inRegex = false;
+        prevNonWs = "/";
+        prevWord = "";
+      }
+      i++;
+      continue;
+    }
+    if (inTemplate) {
+      out += ch;
+      if (ch === "\\" && i + 1 < code.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = false;
+        prevNonWs = "`";
+        prevWord = "";
+        i++;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        out += "{";
+        templateBraceStack.push(0);
+        inTemplate = false;
+        prevNonWs = "{";
+        prevWord = "";
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < code.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        prevNonWs = quote;
+        prevWord = "";
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      out += "//";
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out += "/*";
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inTemplate = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/") {
+      const canStartRegex =
+        !prevNonWs ||
+        "([{,;:=!&|?+-*%^~<>".includes(prevNonWs) ||
+        JS_REGEX_KEYWORDS.has(prevWord);
+      if (canStartRegex) {
+        inRegex = true;
+        inRegexClass = false;
+        out += ch;
+        i++;
+        continue;
+      }
+    }
+
+    if (templateBraceStack.length > 0) {
+      if (ch === "{") {
+        templateBraceStack[templateBraceStack.length - 1]++;
+      } else if (ch === "}") {
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          templateBraceStack.pop();
+          inTemplate = true;
+          out += ch;
+          prevNonWs = "}";
+          prevWord = "";
+          i++;
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1]--;
+      }
+    }
+
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < code.length && isIdentPart(code[end])) end++;
+      const word = code.slice(i, end);
+      if (word === "import" && prevNonWs !== ".") {
+        let ws = end;
+        while (ws < code.length && /\s/.test(code[ws])) ws++;
+        if (code[ws] === "(" && isDynamicImportCallAt(ws)) {
+          out += "__codemodeImport";
+          prevNonWs = "t";
+          prevWord = "__codemodeImport";
+          i = end;
+          continue;
+        }
+      }
+      out += word;
+      prevNonWs = word[word.length - 1];
+      prevWord = word;
+      i = end;
+      continue;
+    }
+
+    out += ch;
+    if (!/\s/.test(ch)) {
+      prevNonWs = ch;
+      prevWord = "";
+    }
+    i++;
+  }
+  return out;
+}
+
 export async function runCode(rawCode: string, workdir: string | undefined, host: HostContext) {
   let cwd: string;
   try {
@@ -1196,6 +1518,25 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     path,
     Bun,
     require: userRequire,
+    __codemodeImport(specifier: unknown, options?: unknown) {
+      if (
+        typeof specifier === "string" &&
+        specifier.length > 0 &&
+        !specifier.startsWith("file:") &&
+        !specifier.startsWith("data:")
+      ) {
+        try {
+          const resolved = Bun.resolveSync(specifier, cwd);
+          return options !== undefined ? import(resolved, options as any) : import(resolved);
+        } catch {
+          if (specifier.startsWith("./") || specifier.startsWith("../")) {
+            const abs = path.resolve(cwd, specifier);
+            return options !== undefined ? import(abs, options as any) : import(abs);
+          }
+        }
+      }
+      return options !== undefined ? import(specifier as string, options as any) : import(specifier as string);
+    },
     fetch: safeFetch,
     read(
       relPath: string,
@@ -1843,7 +2184,8 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     process.chdir(cwd);
     let fn: (...args: unknown[]) => Promise<unknown>;
     try {
-      fn = new AsyncFunction(...keys, `{\n${code}\n}`);
+      const execCode = rewriteDynamicImports(code);
+      fn = new AsyncFunction(...keys, `{\n${execCode}\n}`);
     } catch (compileErr: any) {
       const msg = String(compileErr?.message || compileErr);
       if (/template literal|numeric escape in strict mode/i.test(msg)) {
