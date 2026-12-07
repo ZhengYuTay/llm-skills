@@ -797,21 +797,36 @@ function compactFormat(v: unknown): string {
   if (v === undefined) return "undefined";
   if (isShResult(v)) return `[exit ${v.code}]\n${v.output}`;
   if (isGrepHitArray(v)) {
-    return v
-      .map((h) => {
-        if (!h.before?.length && !h.after?.length) return `${h.file}:${h.line}: ${h.text}`;
-        const out: string[] = [];
+    const hasCtx = v.some((h) => (h.before?.length ?? 0) > 0 || (h.after?.length ?? 0) > 0);
+    if (!hasCtx) return v.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n");
+    const out: string[] = [];
+    let i = 0;
+    while (i < v.length) {
+      const file = v[i].file;
+      const lines = new Map<number, { text: string; isMatch: boolean }>();
+      while (i < v.length && v[i].file === file) {
+        const h = v[i++];
         const bLen = h.before?.length ?? 0;
         if (h.before) {
-          h.before.forEach((l, idx) => out.push(`${h.file}:${h.line - bLen + idx}- ${l}`));
+          for (let j = 0; j < bLen; j++) {
+            const ln = h.line - bLen + j;
+            if (!lines.has(ln)) lines.set(ln, { text: h.before[j], isMatch: false });
+          }
         }
-        out.push(`${h.file}:${h.line}: ${h.text}`);
+        lines.set(h.line, { text: h.text, isMatch: true });
         if (h.after) {
-          h.after.forEach((l, idx) => out.push(`${h.file}:${h.line + 1 + idx}- ${l}`));
+          for (let j = 0; j < h.after.length; j++) {
+            const ln = h.line + 1 + j;
+            if (!lines.has(ln)) lines.set(ln, { text: h.after[j], isMatch: false });
+          }
         }
-        return out.join("\n");
-      })
-      .join("\n");
+      }
+      const sorted = [...lines.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [ln, entry] of sorted) {
+        out.push(`${file}:${ln}${entry.isMatch ? ":" : "-"} ${entry.text}`);
+      }
+    }
+    return out.join("\n");
   }
   if (Array.isArray(v) && v.every((x) => x === null || typeof x !== "object")) {
     return safeJson(v);
@@ -1894,41 +1909,79 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         r = runRg(["-F"]);
       }
       const hits: GrepHit[] = [];
-      let pendingBefore: Array<{ file: string; line: number; text: string }> = [];
+      const maxMatches = gOpts?.maxMatches;
+      let curFile: string | null = null;
+      const fileLines = new Map<number, string>();
+      let fileHits: GrepHit[] = [];
+      let limitFile: string | null = null;
+      let limitEndLine = 0;
+
+      const flushFile = () => {
+        if (ctx > 0 && fileHits.length > 0) {
+          for (const h of fileHits) {
+            const before: string[] = [];
+            for (let l = h.line - ctx; l < h.line; l++) {
+              const t = fileLines.get(l);
+              if (t !== undefined) before.push(t);
+            }
+            const after: string[] = [];
+            for (let l = h.line + 1; l <= h.line + ctx; l++) {
+              const t = fileLines.get(l);
+              if (t !== undefined) after.push(t);
+            }
+            h.before = before;
+            h.after = after;
+          }
+        }
+        fileLines.clear();
+        fileHits = [];
+      };
+
       for (const line of (r.stdout || "").split("\n")) {
         if (!line.trim()) continue;
         try {
           const ev = JSON.parse(line);
-          if (ev.type === "context" && ctx > 0) {
-            const file = ev.data.path.text;
-            const ln = ev.data.line_number;
-            const txt = ev.data.lines.text.replace(/\r?\n$/, "");
-            const last = hits[hits.length - 1];
-            if (last && last.file === file && ln > last.line && ln <= last.line + ctx) {
-              if (!last.after) last.after = [];
-              last.after.push(txt);
-            } else {
-              pendingBefore.push({ file, line: ln, text: txt });
-            }
-          } else if (ev.type === "match") {
-            const file = ev.data.path.text;
-            const ln = ev.data.line_number;
-            const txt = ev.data.lines.text.replace(/\r?\n$/, "");
+          if (ev.type === "end") {
+            flushFile();
+            curFile = null;
+            if (limitFile !== null) break;
+            continue;
+          }
+          if (ev.type !== "context" && ev.type !== "match") continue;
+          const file = ev.data?.path?.text;
+          const ln = ev.data?.line_number;
+          const rawTxt = ev.data?.lines?.text;
+          if (typeof file !== "string" || typeof ln !== "number" || typeof rawTxt !== "string") continue;
+          const txt = rawTxt.replace(/\r?\n$/, "");
+
+          if (limitFile !== null) {
+            if (file !== limitFile || ln > limitEndLine) break;
+            fileLines.set(ln, txt);
+            continue;
+          }
+
+          if (curFile !== null && file !== curFile) {
+            flushFile();
+          }
+          curFile = file;
+          if (ctx > 0) fileLines.set(ln, txt);
+
+          if (ev.type === "match") {
             const hit: GrepHit = { file, line: ln, text: txt };
-            if (ctx > 0) {
-              const before = pendingBefore
-                .filter((b) => b.file === file && b.line < ln && b.line >= ln - ctx)
-                .map((b) => b.text);
-              if (before.length > 0) hit.before = before;
-              pendingBefore = [];
-            }
             hits.push(hit);
-            if (gOpts?.maxMatches && hits.length >= gOpts.maxMatches) break;
-          } else if (ev.type === "end") {
-            pendingBefore = [];
+            if (ctx > 0) fileHits.push(hit);
+            if (maxMatches && hits.length >= maxMatches) {
+              if (ctx > 0) {
+                limitFile = file;
+                limitEndLine = ln + ctx;
+              } else {
+                break;
+              }
+            }
           }
         } catch {}
       }
+      flushFile();
       return hits;
     },
     sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
