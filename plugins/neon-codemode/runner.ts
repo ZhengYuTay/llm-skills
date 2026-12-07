@@ -151,9 +151,11 @@ function headTail(
 interface OutlineItem {
   name: string;
   owner?: string;
+  kind?: "fn" | "type" | "container";
   sig: string;
   start: number;
   end: number;
+  openLine?: number;
   indent: number;
   isTest: boolean;
 }
@@ -413,11 +415,12 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
   return result;
 }
 
-function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
+function findBlockRange(cleanLines: string[], startIdx: number): { openIdx: number; closeIdx: number } {
   let depth = 0;
   let parenDepth = 0;
   let angleDepth = 0;
   let opened = false;
+  let openIdx = -1;
   let afterArrow = false;
   for (let i = startIdx; i < cleanLines.length; i++) {
     const clean = cleanLines[i];
@@ -440,16 +443,25 @@ function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
         // Ignore braces inside parameter lists or generic type arguments before the block body opens.
         if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
         depth++;
-        opened = true;
+        if (!opened) {
+          opened = true;
+          openIdx = i;
+        }
       } else if (ch === "}") {
         if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
         if (opened) depth--;
       }
     }
-    if (opened && depth <= 0) return i;
-    if (!opened && parenDepth === 0 && angleDepth === 0 && clean.trimEnd().endsWith(";")) return i;
+    if (opened && depth <= 0) return { openIdx, closeIdx: i };
+    if (!opened && parenDepth === 0 && angleDepth === 0 && clean.trimEnd().endsWith(";")) {
+      return { openIdx: -1, closeIdx: i };
+    }
   }
-  return Math.min(cleanLines.length - 1, startIdx + 1);
+  return { openIdx, closeIdx: Math.min(cleanLines.length - 1, startIdx + 1) };
+}
+
+function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
+  return findBlockRange(cleanLines, startIdx).closeIdx;
 }
 
 function parsePythonOutline(lines: string[]): OutlineItem[] {
@@ -458,9 +470,25 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
     const m = lines[i].match(/^(\s*)(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
     if (!m) continue;
     const indent = m[1].length;
+    const kw = m[2];
     const name = m[3];
-    let end = i;
-    for (let j = i + 1; j < lines.length; j++) {
+    let openIdx = i;
+    let pDepth = 0;
+    for (let j = i; j < lines.length; j++) {
+      const l = lines[j];
+      for (let c = 0; c < l.length; c++) {
+        if (l[c] === "#") break;
+        if (l[c] === "(" || l[c] === "[") pDepth++;
+        else if (l[c] === ")" || l[c] === "]") pDepth = Math.max(0, pDepth - 1);
+      }
+      if (pDepth === 0 && /:\s*(?:#.*)?$/.test(l)) {
+        openIdx = j;
+        break;
+      }
+      if (j > i + 25) break;
+    }
+    let end = openIdx;
+    for (let j = openIdx + 1; j < lines.length; j++) {
       const trimmed = lines[j].trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       const curIndent = lines[j].match(/^(\s*)/)![1].length;
@@ -469,9 +497,11 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
     }
     items.push({
       name,
+      kind: kw === "class" ? "container" : "fn",
       sig: lines[i].trim().slice(0, 100),
       start: i + 1,
       end: end + 1,
+      openLine: openIdx + 1,
       indent: indent > 0 ? 1 : 0,
       isTest: name.startsWith("test_") || name.startsWith("Test"),
     });
@@ -616,6 +646,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
 
     let matchedName: string | null = null;
     let matchedOwner: string | undefined;
+    let matchedKind: "fn" | "type" | "container" = "fn";
     const isTestDecl = pendingCfgTest || i <= testBlockEnd;
 
     if (depth <= 1 && hasCode) {
@@ -624,21 +655,30 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
           trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/) ||
           trimmed.match(/^(?:unsafe\s+)?(impl)(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s,]*?)(?:\s+for\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?)?\s*(?:\{|where)/);
         if (m) {
+          const kw = m[1];
           matchedName =
-            m[1] === "impl"
+            kw === "impl"
               ? ((m[3] || m[2]).trim().split(/[\s<]/)[0].split("::").pop() || "")
               : m[2];
+          matchedKind =
+            kw === "fn" ? "fn" : kw === "impl" || kw === "trait" || kw === "mod" ? "container" : "type";
         }
       } else if (isGo) {
         const methodM = trimmed.match(/^func\s+\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
         if (methodM) {
           matchedOwner = methodM[1];
           matchedName = methodM[2];
+          matchedKind = "fn";
         } else {
-          const m =
-            trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/) ||
-            trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/);
-          if (m) matchedName = m[1];
+          const fnM = trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+          const typeM = !fnM ? trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/) : null;
+          if (fnM) {
+            matchedName = fnM[1];
+            matchedKind = "fn";
+          } else if (typeM) {
+            matchedName = typeM[1];
+            matchedKind = "type";
+          }
         }
       } else if (isC) {
         const cppQual =
@@ -648,44 +688,65 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
         if (cppQual && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
           matchedOwner = cppQual[1];
           matchedName = cppQual[2];
+          matchedKind = "fn";
         } else {
-          const m =
-            trimmed.match(/^(?:typedef\s+)?(?:struct|enum|union|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^\{]+)?\{/) ||
-            (depth === 0
+          const typeM = trimmed.match(/^(?:typedef\s+)?(struct|enum|union|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^\{]+)?\{/);
+          const fnM =
+            !typeM && depth === 0
               ? trimmed.match(/^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|struct\s+)*[A-Za-z_][A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/)
-              : null);
-          if (m && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
-            matchedName = m[1];
+              : null;
+          if (typeM) {
+            matchedName = typeM[2];
+            matchedKind = typeM[1] === "class" ? "container" : "type";
+          } else if (fnM && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
+            matchedName = fnM[1];
+            matchedKind = "fn";
           }
         }
       } else {
-        let m =
-          trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/) ||
-          (depth === 0
-            ? null
-            : trimmed.match(/^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/));
-        if (!m && depth === 1) {
-          const methodCand = clean.match(/^\s*(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=<|\()/);
-          if (
-            methodCand &&
-            !/^(if|for|while|switch|catch|constructor|return|throw|new|await|typeof|delete|super)\b/.test(methodCand[1]) &&
-            isClassMethodDecl(cleanLines, i, methodCand[0].length)
-          ) {
-            m = methodCand;
+        const topM = trimmed.match(
+          /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/
+        );
+        let m: RegExpMatchArray | null = null;
+        if (topM) {
+          matchedName = topM[2];
+          const kw = topM[1];
+          matchedKind = kw === "class" ? "container" : kw.startsWith("function") ? "fn" : "type";
+        } else {
+          if (depth > 0) {
+            m = trimmed.match(
+              /^(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/
+            );
           }
-        }
-        if (!m && depth === 0) {
-          const arrowCand = trimmed.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)/);
-          if (arrowCand && isArrowDecl(cleanLines, i)) m = arrowCand;
-        }
-        if (m && !/^(if|for|while|switch|catch|constructor)\b/.test(m[1])) {
-          matchedName = m[1];
+          if (!m && depth === 1) {
+            const methodCand = clean.match(
+              /^\s*(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=<|\()/
+            );
+            if (
+              methodCand &&
+              !/^(if|for|while|switch|catch|constructor|return|throw|new|await|typeof|delete|super)\b/.test(methodCand[1]) &&
+              isClassMethodDecl(cleanLines, i, methodCand[0].length)
+            ) {
+              m = methodCand;
+            }
+          }
+          if (!m && depth === 0) {
+            const arrowCand = trimmed.match(
+              /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)/
+            );
+            if (arrowCand && isArrowDecl(cleanLines, i)) m = arrowCand;
+          }
+          if (m && !/^(if|for|while|switch|catch|constructor)\b/.test(m[1])) {
+            matchedName = m[1];
+            matchedKind = "fn";
+          }
         }
       }
     }
 
     if (matchedName) {
-      const endIdx = findBlockEndBrace(cleanLines, i);
+      const range = findBlockRange(cleanLines, i);
+      const endIdx = range.closeIdx;
       if (pendingCfgTest) {
         testBlockEnd = Math.max(testBlockEnd, endIdx);
         pendingCfgTest = false;
@@ -693,9 +754,11 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
       items.push({
         name: matchedName,
         ...(matchedOwner ? { owner: matchedOwner } : {}),
+        kind: matchedKind,
         sig: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         start: i + 1,
         end: endIdx + 1,
+        ...(range.openIdx >= 0 ? { openLine: range.openIdx + 1 } : {}),
         indent: depth > 0 ? 1 : 0,
         isTest: isTestDecl,
       });
@@ -724,6 +787,179 @@ function parseOutline(relPath: string, content: string): OutlineItem[] {
     }
   }
   return items;
+}
+
+function resolveSymbolItems(
+  relPath: string,
+  content: string,
+  name: string,
+  allowSubstring: boolean
+): { items: OutlineItem[]; matches: OutlineItem[]; defaultSep: string; isQualified: boolean } {
+  const items = parseOutline(relPath, content);
+  const ext = path.extname(relPath).toLowerCase();
+  const defaultSep = ext === ".rs" || ext === ".cpp" || ext === ".cc" || ext === ".hpp" || ext === ".h" ? "::" : ".";
+  const trimmedName = name.trim();
+  const qualParts = trimmedName.includes("::") || trimmedName.includes(".") ? trimmedName.split(/::|\./) : null;
+  const isQualified =
+    qualParts !== null &&
+    qualParts.length >= 2 &&
+    qualParts.every((p) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(p));
+  let matches: OutlineItem[];
+  if (isQualified && qualParts) {
+    const ownerQ = qualParts[qualParts.length - 2];
+    const memberQ = qualParts[qualParts.length - 1];
+    matches = items.filter((it) => it.owner === ownerQ && it.name === memberQ);
+    if (matches.length === 0) {
+      const oLow = ownerQ.toLowerCase();
+      const mLow = memberQ.toLowerCase();
+      matches = items.filter((it) => it.owner?.toLowerCase() === oLow && it.name.toLowerCase() === mLow);
+    }
+    if (matches.length === 0 && allowSubstring) {
+      const oLow = ownerQ.toLowerCase();
+      const mLow = memberQ.toLowerCase();
+      matches = items.filter(
+        (it) => it.owner !== undefined && it.owner.toLowerCase().includes(oLow) && it.name.toLowerCase().includes(mLow)
+      );
+    }
+  } else {
+    matches = items.filter((it) => it.name === trimmedName);
+    if (matches.length === 0) {
+      const lower = trimmedName.toLowerCase();
+      matches = items.filter((it) => it.name.toLowerCase() === lower);
+    }
+    if (matches.length === 0 && allowSubstring) {
+      const lower = trimmedName.toLowerCase();
+      matches = items.filter((it) => it.name.toLowerCase().includes(lower));
+    }
+  }
+  const nonTest = matches.filter((it) => !it.isTest);
+  if (nonTest.length > 0) matches = nonTest;
+  return { items, matches, defaultSep, isQualified };
+}
+
+function formatSymbolNotFound(
+  fnName: string,
+  relPath: string,
+  name: string,
+  items: OutlineItem[],
+  defaultSep: string,
+  isQualified: boolean
+): string {
+  const displayNames = items.map((it) => (isQualified && it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name));
+  const unique = [...new Set(displayNames)];
+  const tokens = name.trim().toLowerCase().split(/[:_.\-\s]+/).filter((t) => t.length >= 2);
+  const ranked =
+    tokens.length > 0
+      ? [...unique].sort((a, b) => {
+          const al = a.toLowerCase();
+          const bl = b.toLowerCase();
+          const sa = tokens.reduce((s, t) => s + (al.includes(t) ? 1 : 0), 0);
+          const sb = tokens.reduce((s, t) => s + (bl.includes(t) ? 1 : 0), 0);
+          return sb - sa;
+        })
+      : unique;
+  const shown = ranked.slice(0, 25).join(", ");
+  const extra = ranked.length > 25 ? ` (+${ranked.length - 25} more)` : "";
+  return `${fnName}(${relPath}, ${JSON.stringify(name)}): not found. Symbols: ${shown}${extra}`;
+}
+
+function buildSkeleton(
+  relPath: string,
+  content: string,
+  opts?: { noTests?: boolean; maxStructLines?: number }
+): string {
+  const ext = path.extname(relPath).toLowerCase();
+  const isPy = ext === ".py";
+  const noTests = opts?.noTests !== false;
+  const maxTypeLines = Math.max(8, opts?.maxStructLines ?? 40);
+  const lines = content.split("\n");
+  const items = parseOutline(relPath, content);
+
+  // Build non-overlapping collapse spans: 1-indexed startLine -> { skipTo, replacementLine }
+  const collapseMap = new Map<number, { skipTo: number; line: string }>();
+
+  // 1) Collapse Rust #[cfg(test)] blocks or Vitest inline tests while preserving original line numbers
+  if (noTests) {
+    if (ext === ".rs") {
+      const cleanLines = stripLinesForBraces(lines, ext);
+      for (let i = 0; i < lines.length; i++) {
+        if (/^\s*#\[cfg\(test\)\]/.test(lines[i])) {
+          const endIdx = findBlockEndBrace(cleanLines, i);
+          collapseMap.set(i + 1, {
+            skipTo: endIdx + 1,
+            line: `${i + 1}: // [test L${i + 1}-L${endIdx + 1} (${endIdx - i + 1}L) omitted]`,
+          });
+          i = endIdx;
+        }
+      }
+    } else {
+      const markerIdx = lines.findIndex((l) => /^\s*if\s*\(\s*import\.meta\.vitest\b/.test(l));
+      if (markerIdx !== -1) {
+        collapseMap.set(markerIdx + 1, {
+          skipTo: lines.length,
+          line: `${markerIdx + 1}: // [inline tests L${markerIdx + 1}-L${lines.length} (${lines.length - markerIdx}L) omitted]`,
+        });
+      }
+    }
+  }
+
+  const isInsideCollapse = (ln: number): boolean => {
+    for (const [s, c] of collapseMap) {
+      if (ln >= s && ln <= c.skipTo) return true;
+    }
+    return false;
+  };
+
+  // 2) Collapse function/method bodies & oversized type bodies
+  for (const it of items) {
+    if (isInsideCollapse(it.start)) continue;
+    if (noTests && it.isTest) {
+      collapseMap.set(it.start, {
+        skipTo: it.end,
+        line: `${it.start}: ${isPy ? "#" : "//"} [test ${it.name} L${it.start}-L${it.end} (${it.end - it.start + 1}L) omitted]`,
+      });
+      continue;
+    }
+    const span = it.end - it.start + 1;
+    if (it.kind === "fn" && span >= 4 && it.openLine !== undefined && it.openLine < it.end) {
+      const ol = it.openLine;
+      const rawOpen = lines[ol - 1] ?? "";
+      if (isPy) {
+        const ind = (lines[it.start - 1]?.match(/^(\s*)/) || ["", ""])[1];
+        collapseMap.set(ol + 1, {
+          skipTo: it.end,
+          line: `${ol + 1}: ${ind}    ...  # L${it.start}-L${it.end} (${span}L)`,
+        });
+      } else {
+        const bracePos = rawOpen.lastIndexOf("{");
+        const prefix = bracePos >= 0 ? rawOpen.slice(0, bracePos).trimEnd() : rawOpen.trimEnd();
+        collapseMap.set(ol, {
+          skipTo: it.end,
+          line: `${ol}: ${prefix} { /* L${it.start}-L${it.end} (${span}L) */ }`,
+        });
+      }
+    } else if (it.kind === "type" && span > maxTypeLines) {
+      const cutAt = it.start + maxTypeLines - 4;
+      if (cutAt < it.end - 1) {
+        collapseMap.set(cutAt, {
+          skipTo: it.end - 1,
+          line: `${cutAt}: ${isPy ? "#" : "//"} [... ${it.end - cutAt} more lines in ${it.name} (L${it.start}-L${it.end}) ...]`,
+        });
+      }
+    }
+  }
+
+  const out: string[] = [];
+  for (let ln = 1; ln <= lines.length; ln++) {
+    const c = collapseMap.get(ln);
+    if (c) {
+      out.push(c.line);
+      ln = c.skipTo;
+      continue;
+    }
+    out.push(`${ln}: ${lines[ln - 1]}`);
+  }
+  return `=== ${relPath} (${lines.length}L, skeleton) ===\n${out.join("\n")}`;
 }
 
 function stripTestsFromSource(relPath: string, content: string): string {
@@ -949,6 +1185,142 @@ function boundUtf8Bytes(text: string, maxBytes: number): string {
   return cur;
 }
 
+function summarizeShOutput(code: number, stdoutRaw: string, stderrRaw: string, maxChars = 3500): string {
+  const combined = [stdoutRaw, stderrRaw].filter(Boolean).join("\n");
+  if (!combined) return `[exit ${code}] (no output)`;
+  const lines = combined.split(/\r?\n/);
+
+  // 1) Unified git diff summary when large
+  if (/^diff --git /m.test(combined)) {
+    if (combined.length <= maxChars) return `[exit ${code}]\n${combined}`;
+    const out: string[] = [`[exit ${code}] git diff summary:`];
+    let curFile = "";
+    let added = 0;
+    let deleted = 0;
+    let hunks: string[] = [];
+    const flush = () => {
+      if (!curFile) return;
+      out.push(`  ${curFile} (+${added}/-${deleted})${hunks.length ? `  [${hunks.slice(0, 4).join(" | ")}${hunks.length > 4 ? ` +${hunks.length - 4}` : ""}]` : ""}`);
+      added = 0;
+      deleted = 0;
+      hunks = [];
+    };
+    for (const l of lines) {
+      if (l.startsWith("diff --git ")) {
+        flush();
+        const m = l.match(/^diff --git a\/(.+?) b\/(.+)$/);
+        curFile = m ? m[2] : l.slice(11);
+      } else if (l.startsWith("@@ ")) {
+        hunks.push(l.slice(0, 90));
+      } else if (l.startsWith("+") && !l.startsWith("+++")) {
+        added++;
+      } else if (l.startsWith("-") && !l.startsWith("---")) {
+        deleted++;
+      }
+    }
+    flush();
+    return headTail(out.join("\n"), maxChars, 0.7, false);
+  }
+
+  // 2) Cargo / rustc compiler & test output
+  const isRustOut =
+    /^error(?:\[E\d+\])?:/m.test(combined) ||
+    /^test result:/m.test(combined) ||
+    /^\s*Compiling\s+\S+/m.test(combined);
+  if (isRustOut) {
+    const out: string[] = [`[exit ${code}]`];
+    const diagBlocks: string[] = [];
+    const testFailed: string[] = [];
+    const testResults: string[] = [];
+    let inFailures = false;
+    const failureDetails: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^(?:error(?:\[E\d+\])?|warning(?:\([^)]+\))?):/.test(l)) {
+        if (diagBlocks.length < 18) {
+          const blk = [l];
+          for (let j = i + 1; j < Math.min(lines.length, i + 9); j++) {
+            const nl = lines[j];
+            if (!nl.trim()) break;
+            if (/^(?:error|warning|test result:|test\s+\S+\s+\.\.\.|failures:|Compiling |Checking |Finished |Running )/.test(nl)) break;
+            blk.push(nl);
+          }
+          diagBlocks.push(blk.join("\n"));
+        }
+      } else if (/^test\s+\S+\s+\.\.\.\s+FAILED/.test(l)) {
+        testFailed.push(l);
+      } else if (/^test result:/.test(l)) {
+        testResults.push(l);
+        inFailures = false;
+      } else if (l === "failures:") {
+        inFailures = true;
+      } else if (inFailures && failureDetails.length < 40) {
+        failureDetails.push(l);
+      }
+    }
+    if (diagBlocks.length) out.push(diagBlocks.join("\n\n"));
+    if (testFailed.length) out.push("Failed tests:\n" + testFailed.slice(0, 25).join("\n"));
+    if (failureDetails.length) out.push("Failure details:\n" + failureDetails.join("\n"));
+    if (testResults.length) out.push(testResults.join("\n"));
+    if (out.length === 1) {
+      const nonNoise = lines.filter((l) => !/^\s*(?:Compiling|Downloading|Checking|Fresh|Running|Doc-tests)\s+/.test(l) && !/^test\s+\S+\s+\.\.\.\s+ok$/.test(l));
+      out.push(nonNoise.slice(-30).join("\n"));
+    }
+    return headTail(out.join("\n"), maxChars, 0.65, false);
+  }
+
+  // 3) TypeScript / Bun / Vitest / Jest / ESLint
+  const isJsTestOrTsc =
+    /error TS\d+:/.test(combined) ||
+    /^\((?:pass|fail)\)\s+/m.test(combined) ||
+    /^\s*(?:FAIL|PASS)\s+\S+/m.test(combined);
+  if (isJsTestOrTsc) {
+    const out: string[] = [`[exit ${code}]`];
+    const picked: string[] = [];
+    let captureAfter = 0;
+    for (const l of lines) {
+      if (
+        /error TS\d+:|^\(fail\)|^\s*FAIL\s+|^\s*Expected:|^\s*Received:|^\s*error:|^\s*AssertionError|^\s*TypeError:|^\s*ReferenceError:|ran \d+ tests|^\s*\d+\s+(?:pass|fail)\b|^\s*Test Files|^\s*Tests\s+/i.test(l)
+      ) {
+        picked.push(l);
+        captureAfter = /^\(fail\)|^\s*FAIL\s+/.test(l) ? 5 : 0;
+      } else if (captureAfter > 0) {
+        picked.push(l);
+        captureAfter--;
+      }
+    }
+    out.push(picked.length ? picked.join("\n") : lines.slice(-30).join("\n"));
+    return headTail(out.join("\n"), maxChars, 0.65, false);
+  }
+
+  // 4) Python (pytest / mypy / ruff) & Go (go test / go build)
+  if (/^FAILED\s+|^===+ FAILURES ===+|^--- FAIL:|^FAIL\t/m.test(combined)) {
+    const out: string[] = [`[exit ${code}]`];
+    const picked = lines.filter((l) =>
+      /^(?:FAILED\s+|E\s{3}|--- FAIL:|FAIL\t|ok\t|=+ .* (?:passed|failed|error).* =+|\S+\.(?:py|go):\d+:)/.test(l)
+    );
+    out.push(picked.length ? picked.join("\n") : lines.slice(-30).join("\n"));
+    return headTail(out.join("\n"), maxChars, 0.65, false);
+  }
+
+  // 5) Generic fallback
+  if (combined.length <= maxChars) return `[exit ${code}]\n${combined}`;
+  const seen = new Set<string>();
+  const hot: string[] = [];
+  for (const l of lines) {
+    if (/\b(?:error|failed|fail|panic|exception|fatal|warn(?:ing)?)\b/i.test(l) && !seen.has(l)) {
+      seen.add(l);
+      hot.push(l);
+      if (hot.length >= 40) break;
+    }
+  }
+  const tail = lines.slice(-15);
+  const body = hot.length
+    ? `Key lines (${hot.length}):\n${hot.join("\n")}\n\nTail:\n${tail.join("\n")}`
+    : combined;
+  return headTail(`[exit ${code}]\n${body}`, maxChars, 0.6, false);
+}
+
 function buildShResult(
   code: number,
   stdoutRaw: string,
@@ -999,6 +1371,7 @@ function buildShResult(
     charAt: { value: (i: number) => out.charAt(i), enumerable: false },
     at: { value: (i: number) => out.at(i), enumerable: false },
     lines: { value: () => out.split(/\r?\n/).filter((l) => l.length > 0), enumerable: false },
+    summary: { value: (maxC?: number) => summarizeShOutput(code, stdoutRaw, stderrRaw, maxC), enumerable: false },
     json: {
       value: () => {
         if (code !== 0) {
@@ -1041,6 +1414,7 @@ function buildShResult(
     output: string;
     json: () => any;
     lines: () => string[];
+    summary: (maxChars?: number) => string;
   };
 }
 
@@ -1515,6 +1889,27 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   };
 
   let activeTxSnapshots: Map<string, string | null> | null = null;
+  let activeTxCollect = false;
+  let activeTxErrors: string[] = [];
+  const MAX_COLLECTED_TX_ERRORS = 8;
+  function formatCollectedTxErrors(errs: string[]): string {
+    return `tx() collected ${errs.length} edit error(s):\n\n${errs.map((e, i) => `[${i + 1}/${errs.length}] ${e}`).join("\n\n")}`;
+  }
+  function recordOrThrowTxError(msg: string): string {
+    if (activeTxSnapshots && activeTxCollect) {
+      activeTxErrors.push(msg);
+      if (activeTxErrors.length >= MAX_COLLECTED_TX_ERRORS) {
+        throw new Error(formatCollectedTxErrors(activeTxErrors));
+      }
+      return `[tx deferred error #${activeTxErrors.length}]`;
+    }
+    throw new Error(msg);
+  }
+  function guardPendingTxErrors() {
+    if (activeTxSnapshots && activeTxErrors.length > 0) {
+      throw new Error(formatCollectedTxErrors(activeTxErrors));
+    }
+  }
   function snapshotBeforeMutate(abs: string) {
     if (!activeTxSnapshots || activeTxSnapshots.has(abs)) return;
     activeTxSnapshots.set(abs, fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : null);
@@ -1610,6 +2005,18 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         })
         .join("\n");
     },
+    skeleton(
+      relPathOrPaths: string | string[],
+      opts?: { noTests?: boolean; maxStructLines?: number }
+    ): string {
+      const list = Array.isArray(relPathOrPaths) ? relPathOrPaths : [relPathOrPaths];
+      return list
+        .map((p) => {
+          const content = readFileOrSuggest(p, resolveSafe(p));
+          return buildSkeleton(p, content, opts);
+        })
+        .join("\n\n");
+    },
     outline(relPath: string): string {
       const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const items = parseOutline(relPath, content);
@@ -1620,74 +2027,62 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       );
       return `${relPath} (${totalLines} lines, ${items.length} symbols):\n${rows.join("\n")}`;
     },
-    readSymbol(relPath: string, name: string): string {
+    readSymbol(relPath: string, nameOrNames: string | string[]): string {
       const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const lines = content.split("\n");
-      const items = parseOutline(relPath, content);
-      const ext = path.extname(relPath).toLowerCase();
-      const defaultSep = ext === ".rs" || ext === ".cpp" || ext === ".cc" || ext === ".hpp" || ext === ".h" ? "::" : ".";
-      const trimmedName = name.trim();
-      const qualParts = trimmedName.includes("::") || trimmedName.includes(".")
-        ? trimmedName.split(/::|\./)
-        : null;
-      const isQualified =
-        qualParts !== null &&
-        qualParts.length >= 2 &&
-        qualParts.every((p) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(p));
-      let matches: OutlineItem[];
-      if (isQualified && qualParts) {
-        const ownerQ = qualParts[qualParts.length - 2];
-        const memberQ = qualParts[qualParts.length - 1];
-        matches = items.filter((it) => it.owner === ownerQ && it.name === memberQ);
+      const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
+      const blocks: string[] = [];
+      for (const name of names) {
+        const { items, matches, defaultSep, isQualified } = resolveSymbolItems(relPath, content, name, true);
         if (matches.length === 0) {
-          const oLow = ownerQ.toLowerCase();
-          const mLow = memberQ.toLowerCase();
-          matches = items.filter((it) => it.owner?.toLowerCase() === oLow && it.name.toLowerCase() === mLow);
+          throw new Error(formatSymbolNotFound("readSymbol", relPath, name, items, defaultSep, isQualified));
         }
-        if (matches.length === 0) {
-          const oLow = ownerQ.toLowerCase();
-          const mLow = memberQ.toLowerCase();
-          matches = items.filter(
-            (it) => it.owner !== undefined && it.owner.toLowerCase().includes(oLow) && it.name.toLowerCase().includes(mLow)
-          );
-        }
-      } else {
-        matches = items.filter((it) => it.name === trimmedName);
-        if (matches.length === 0) {
-          const lower = trimmedName.toLowerCase();
-          matches = items.filter((it) => it.name.toLowerCase().includes(lower));
-        }
-      }
-      const nonTest = matches.filter((it) => !it.isTest);
-      if (nonTest.length > 0) matches = nonTest;
-      if (matches.length === 0) {
-        const displayNames = items.map((it) => (isQualified && it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name));
-        const unique = [...new Set(displayNames)];
-        const tokens = trimmedName.toLowerCase().split(/[:_.\-\s]+/).filter((t) => t.length >= 2);
-        const ranked = tokens.length > 0
-          ? [...unique].sort((a, b) => {
-              const al = a.toLowerCase();
-              const bl = b.toLowerCase();
-              const sa = tokens.reduce((s, t) => s + (al.includes(t) ? 1 : 0), 0);
-              const sb = tokens.reduce((s, t) => s + (bl.includes(t) ? 1 : 0), 0);
-              return sb - sa;
-            })
-          : unique;
-        const shown = ranked.slice(0, 25).join(", ");
-        const extra = ranked.length > 25 ? ` (+${ranked.length - 25} more)` : "";
-        throw new Error(`readSymbol(${relPath}, ${JSON.stringify(name)}): not found. Symbols: ${shown}${extra}`);
-      }
-      return matches
-        .slice(0, 4)
-        .map((it) => {
+        for (const it of matches.slice(0, 4)) {
           const body = lines
             .slice(it.start - 1, it.end)
             .map((l, idx) => `${it.start + idx}: ${l}`)
             .join("\n");
           const label = it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name;
-          return `=== ${relPath}:${it.start}-${it.end} (${label}) ===\n${body}`;
-        })
-        .join("\n\n");
+          blocks.push(`=== ${relPath}:${it.start}-${it.end} (${label}) ===\n${body}`);
+        }
+      }
+      return blocks.join("\n\n");
+    },
+    editSymbol(relPath: string, name: string, replacement: string): string {
+      const abs = resolveSafe(relPath);
+      const src = readFileOrSuggest(relPath, abs);
+      const { items, matches, defaultSep, isQualified } = resolveSymbolItems(relPath, src, name, false);
+      if (matches.length === 0) {
+        return recordOrThrowTxError(formatSymbolNotFound("editSymbol", relPath, name, items, defaultSep, isQualified));
+      }
+      if (matches.length > 1) {
+        const list = matches
+          .slice(0, 8)
+          .map((it) => `  L${it.start}-L${it.end} ${it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name}`)
+          .join("\n");
+        return recordOrThrowTxError(
+          `editSymbol(${relPath}, ${JSON.stringify(name)}): matched ${matches.length} symbols; qualify with Owner${defaultSep}name or use splice():\n${list}`
+        );
+      }
+      const sym = matches[0];
+      const hadTrailingNl = src.endsWith("\n");
+      const lines = (hadTrailingNl ? src.slice(0, -1) : src).split("\n");
+      const repText = typeof replacement === "string" ? replacement : String(replacement);
+      const repClean = repText.endsWith("\n") ? repText.slice(0, -1) : repText;
+      let repLines = repText === "" ? [] : repClean.split("\n");
+      // Auto-indent unindented replacement to match nested symbol's indentation (e.g., impl/class method)
+      const origIndent = ((lines[sym.start - 1] || "").match(/^[\t ]*/) || [""])[0];
+      const firstNonEmptyRep = repLines.find((l) => l.trim().length > 0);
+      if (origIndent && firstNonEmptyRep && !/^[\t ]/.test(firstNonEmptyRep)) {
+        repLines = repLines.map((l) => (l.trim().length === 0 ? "" : origIndent + l));
+      }
+      snapshotBeforeMutate(abs);
+      lines.splice(sym.start - 1, sym.end - sym.start + 1, ...repLines);
+      const next = lines.join("\n") + (hadTrailingNl ? "\n" : "");
+      fs.writeFileSync(abs, next, "utf8");
+      changed.add(path.relative(cwd, abs));
+      const label = sym.owner ? `${sym.owner}${defaultSep}${sym.name}` : sym.name;
+      return `edited ${relPath} (symbol ${label} L${sym.start}-L${sym.end} -> ${repLines.length} line(s))`;
     },
     write(relPath: string, content: string | Uint8Array): string {
       const abs = resolveSafe(relPath);
@@ -1707,7 +2102,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       relPath: string,
       target: string | RegExp,
       replacement: string | ((...args: any[]) => string),
-      opts?: { all?: boolean }
+      opts?: { all?: boolean; near?: number | string }
     ): string {
       const abs = resolveSafe(relPath);
       const src = readFileOrSuggest(relPath, abs);
@@ -1715,9 +2110,9 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         const flags = opts?.all && !target.flags.includes("g") ? target.flags + "g" : target.flags;
         const re = new RegExp(target.source, flags);
         const matches = [...src.matchAll(new RegExp(target.source, flags.includes("g") ? flags : flags + "g"))];
-        if (matches.length === 0) throw new Error(`edit(${relPath}): regex ${target} matched 0 times`);
+        if (matches.length === 0) return recordOrThrowTxError(`edit(${relPath}): regex ${target} matched 0 times`);
         if (matches.length > 1 && !re.global && !opts?.all) {
-          throw new Error(`edit(${relPath}): regex ${target} matched ${matches.length} times; use /g or { all: true }`);
+          return recordOrThrowTxError(`edit(${relPath}): regex ${target} matched ${matches.length} times; use /g or { all: true }`);
         }
         snapshotBeforeMutate(abs);
         const next = src.replace(re, replacement as any);
@@ -1730,6 +2125,46 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const count = parts.length - 1;
       const repRaw = typeof replacement === "function" ? replacement(targetStr) : replacement;
       const repStr = typeof repRaw === "string" ? repRaw : String(repRaw);
+
+      const pickByNear = (
+        lineNos: number[]
+      ): { chosenIdx: number; label: string } | { error: string } => {
+        const near = opts?.near;
+        if (typeof near === "number") {
+          const ranked = lineNos
+            .map((ln, idx) => ({ idx, ln, dist: Math.abs(ln - near) }))
+            .filter((x) => x.dist <= 60)
+            .sort((a, b) => a.dist - b.dist);
+          if (ranked.length === 1 || (ranked.length >= 2 && ranked[0].dist < ranked[1].dist)) {
+            return { chosenIdx: ranked[0].idx, label: `L${ranked[0].ln} near L${near}` };
+          }
+          return {
+            error: `edit(${relPath}): near L${near} could not uniquely disambiguate matches at lines ${lineNos.slice(0, 8).map((n) => `L${n}`).join(", ")}`,
+          };
+        }
+        if (typeof near === "string") {
+          const { items, matches, defaultSep, isQualified } = resolveSymbolItems(relPath, src, near, false);
+          if (matches.length === 0) {
+            return { error: formatSymbolNotFound("edit.near", relPath, near, items, defaultSep, isQualified) };
+          }
+          if (matches.length > 1) {
+            const list = matches.slice(0, 6).map((it) => `L${it.start}-L${it.end} ${it.owner ? `${it.owner}${defaultSep}${it.name}` : it.name}`).join(", ");
+            return { error: `edit(${relPath}): near symbol ${JSON.stringify(near)} is ambiguous (${list})` };
+          }
+          const sym = matches[0];
+          const inSym = lineNos
+            .map((ln, idx) => ({ idx, ln }))
+            .filter((x) => x.ln >= sym.start && x.ln <= sym.end);
+          if (inSym.length === 1) {
+            return { chosenIdx: inSym[0].idx, label: `L${inSym[0].ln} in ${sym.name}` };
+          }
+          return {
+            error: `edit(${relPath}): target matched ${inSym.length} time(s) inside ${sym.name} (L${sym.start}-L${sym.end}); total matches in file: ${lineNos.length}`,
+          };
+        }
+        return { error: "" };
+      };
+
       if (count === 0) {
         // Safe unique whitespace/indentation-only auto-reindent fallback
         const srcLines = src.split("\n");
@@ -1748,10 +2183,17 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             }
             if (ok) trimHits.push(i);
           }
-          if (trimHits.length === 1) {
-            const startIdx = trimHits[0];
+          let chosenStartIdx = trimHits.length === 1 ? trimHits[0] : -1;
+          let nearTag = "";
+          if (trimHits.length > 1 && opts?.near !== undefined) {
+            const picked = pickByNear(trimHits.map((idx) => idx + 1));
+            if ("error" in picked) return recordOrThrowTxError(picked.error);
+            chosenStartIdx = trimHits[picked.chosenIdx];
+            nearTag = `, ${picked.label}`;
+          }
+          if (chosenStartIdx !== -1) {
             const tIndent = (targetLines[firstNonEmpty].match(/^[\t ]*/) || [""])[0];
-            const sIndent = (srcLines[startIdx + firstNonEmpty].match(/^[\t ]*/) || [""])[0];
+            const sIndent = (srcLines[chosenStartIdx + firstNonEmpty].match(/^[\t ]*/) || [""])[0];
             const reindented = repStr.split("\n").map((line) => {
               if (line.trim().length === 0) return "";
               if (tIndent && line.startsWith(tIndent)) return sIndent + line.slice(tIndent.length);
@@ -1759,29 +2201,41 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
               return line;
             });
             snapshotBeforeMutate(abs);
-            srcLines.splice(startIdx, targetLines.length, ...reindented);
+            srcLines.splice(chosenStartIdx, targetLines.length, ...reindented);
             fs.writeFileSync(abs, srcLines.join("\n"), "utf8");
             changed.add(path.relative(cwd, abs));
-            return `edited ${relPath} (1 replacement, auto-reindented L${startIdx + 1}-L${startIdx + targetLines.length})`;
+            return `edited ${relPath} (1 replacement, auto-reindented L${chosenStartIdx + 1}-L${chosenStartIdx + targetLines.length}${nearTag})`;
           }
           if (trimHits.length > 1) {
             const loc = trimHits.slice(0, 5).map((idx) => `  L${idx + 1}: ${srcLines[idx].trim()}`).join("\n");
-            throw new Error(`edit(${relPath}): whitespace-normalized target matched ${trimHits.length} times:\n${loc}`);
+            return recordOrThrowTxError(`edit(${relPath}): whitespace-normalized target matched ${trimHits.length} times (pass { near: lineOrSymbol } or narrow target):\n${loc}`);
           }
         }
-        throw new Error(diagnoseMissingTarget(relPath, src, targetStr));
+        return recordOrThrowTxError(diagnoseMissingTarget(relPath, src, targetStr));
       }
       if (count > 1 && !opts?.all) {
         const lines = src.split("\n");
-        const hits: string[] = [];
+        const offsets: number[] = [];
+        const lineNos: number[] = [];
         let idx = 0;
-        while ((idx = src.indexOf(targetStr, idx)) !== -1 && hits.length < 5) {
-          const lineNo = src.slice(0, idx).split("\n").length;
-          hits.push(`  L${lineNo}: ${(lines[lineNo - 1] || "").trim()}`);
-          idx += targetStr.length;
+        while ((idx = src.indexOf(targetStr, idx)) !== -1) {
+          offsets.push(idx);
+          lineNos.push(src.slice(0, idx).split("\n").length);
+          idx += Math.max(1, targetStr.length);
         }
-        throw new Error(
-          `edit(${relPath}): target matched ${count} times; pass { all: true } or narrow target:\n${hits.join("\n")}`
+        if (opts?.near !== undefined) {
+          const picked = pickByNear(lineNos);
+          if ("error" in picked) return recordOrThrowTxError(picked.error);
+          const off = offsets[picked.chosenIdx];
+          snapshotBeforeMutate(abs);
+          const next = src.slice(0, off) + repStr + src.slice(off + targetStr.length);
+          fs.writeFileSync(abs, next, "utf8");
+          changed.add(path.relative(cwd, abs));
+          return `edited ${relPath} (1 replacement, ${picked.label})`;
+        }
+        const hits = lineNos.slice(0, 5).map((ln) => `  L${ln}: ${(lines[ln - 1] || "").trim()}`);
+        return recordOrThrowTxError(
+          `edit(${relPath}): target matched ${count} times; pass { all: true }, { near: lineOrSymbol }, or narrow target:\n${hits.join("\n")}`
         );
       }
       snapshotBeforeMutate(abs);
@@ -1803,11 +2257,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const hadTrailingNl = src.endsWith("\n");
       const lines = (hadTrailingNl ? src.slice(0, -1) : src).split("\n");
       if (startLine < 1 || startLine > lines.length + 1) {
-        throw new Error(`splice(${relPath}): startLine ${startLine} out of range (1..${lines.length + 1})`);
+        return recordOrThrowTxError(`splice(${relPath}): startLine ${startLine} out of range (1..${lines.length + 1})`);
       }
       const effEnd = hadTrailingNl && endLine === lines.length + 1 ? lines.length : endLine;
       if (effEnd < 0 || effEnd > lines.length) {
-        throw new Error(`splice(${relPath}): endLine ${endLine} out of range (0..${lines.length})`);
+        return recordOrThrowTxError(`splice(${relPath}): endLine ${endLine} out of range (0..${lines.length})`);
       }
       const delCount = effEnd >= startLine ? effEnd - startLine + 1 : 0;
       const sliceText = delCount > 0 ? lines.slice(startLine - 1, effEnd).join("\n") : "";
@@ -1818,7 +2272,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             .slice(Math.max(0, startLine - 2), Math.min(lines.length, Math.max(endLine, startLine) + 1))
             .map((l, idx) => `  L${Math.max(1, startLine - 1) + idx}: ${l}`)
             .join("\n");
-          throw new Error(`splice(${relPath}, L${startLine}-L${endLine}): expect ${expect} did not match slice:\n${preview}`);
+          return recordOrThrowTxError(`splice(${relPath}, L${startLine}-L${endLine}): expect ${expect} did not match slice:\n${preview}`);
         }
       }
       const repText = typeof replacement === "string" ? replacement : String(replacement);
@@ -1831,13 +2285,19 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       changed.add(path.relative(cwd, abs));
       return `spliced ${relPath} (L${startLine}-L${endLine} -> ${repLines.length} line(s))`;
     },
-    async tx<T>(fn: () => T | Promise<T>): Promise<T> {
+    async tx<T>(fn: () => T | Promise<T>, opts?: { collectErrors?: boolean }): Promise<T> {
       if (activeTxSnapshots) throw new Error("Nested tx() is not supported.");
       const snaps = new Map<string, string | null>();
       const changedBefore = new Set(changed);
       activeTxSnapshots = snaps;
+      activeTxCollect = Boolean(opts?.collectErrors);
+      activeTxErrors = [];
       try {
-        return await fn();
+        const res = await fn();
+        if (activeTxErrors.length > 0) {
+          throw new Error(formatCollectedTxErrors(activeTxErrors));
+        }
+        return res;
       } catch (err: any) {
         for (const [abs, prev] of snaps) {
           try {
@@ -1851,9 +2311,82 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         changed.clear();
         for (const c of changedBefore) changed.add(c);
         const msg = err?.message || String(err);
-        throw new Error(`${msg}\n[tx rolled back ${snaps.size} file(s)]`);
+        const combinedMsg =
+          activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
+            ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
+            : msg;
+        throw new Error(`${combinedMsg}\n[tx rolled back ${snaps.size} file(s)]`);
       } finally {
         activeTxSnapshots = null;
+        activeTxCollect = false;
+        activeTxErrors = [];
+      }
+    },
+    applyEdits(
+      ops: Array<{
+        path: string;
+        target?: string | RegExp;
+        replace: string;
+        all?: boolean;
+        near?: number | string;
+        symbol?: string;
+        start?: number;
+        end?: number;
+        expect?: string | RegExp;
+      }>
+    ): string {
+      if (!Array.isArray(ops) || ops.length === 0) {
+        throw new Error("applyEdits(ops): expected a non-empty array of edit operations");
+      }
+      const runBatch = () => {
+        const receipts: string[] = [];
+        for (const op of ops) {
+          if (op.symbol !== undefined) {
+            receipts.push(helpers.editSymbol(op.path, op.symbol, op.replace));
+          } else if (op.start !== undefined && op.end !== undefined) {
+            receipts.push(helpers.splice(op.path, op.start, op.end, op.replace, op.expect));
+          } else if (op.target !== undefined) {
+            receipts.push(helpers.edit(op.path, op.target, op.replace, { all: op.all, near: op.near }));
+          } else {
+            recordOrThrowTxError(`applyEdits(${op.path}): op must specify target, symbol, or start+end`);
+          }
+        }
+        return `Applied ${receipts.length} edit(s):\n- ${receipts.join("\n- ")}`;
+      };
+      if (activeTxSnapshots) return runBatch();
+      const snaps = new Map<string, string | null>();
+      const changedBefore = new Set(changed);
+      activeTxSnapshots = snaps;
+      activeTxCollect = true;
+      activeTxErrors = [];
+      try {
+        const res = runBatch();
+        if (activeTxErrors.length > 0) {
+          throw new Error(formatCollectedTxErrors(activeTxErrors));
+        }
+        return res;
+      } catch (err: any) {
+        for (const [abs, prev] of snaps) {
+          try {
+            if (prev === null) {
+              if (fs.existsSync(abs)) fs.unlinkSync(abs);
+            } else {
+              fs.writeFileSync(abs, prev, "utf8");
+            }
+          } catch {}
+        }
+        changed.clear();
+        for (const c of changedBefore) changed.add(c);
+        const msg = err?.message || String(err);
+        const combinedMsg =
+          activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
+            ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
+            : msg;
+        throw new Error(`${combinedMsg}\n[tx rolled back ${snaps.size} file(s)]`);
+      } finally {
+        activeTxSnapshots = null;
+        activeTxCollect = false;
+        activeTxErrors = [];
       }
     },
     glob(pattern: string): string[] {
@@ -1985,6 +2518,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       return hits;
     },
     sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
+      guardPendingTxErrors();
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const rawStdin = opts?.stdin;
@@ -2007,6 +2541,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       return buildShResult(timedOut ? 124 : (r.status ?? 1), r.stdout || "", errOut, maxC, cwdState);
     },
     async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
+      guardPendingTxErrors();
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const rawStdin = opts?.stdin;
@@ -2060,6 +2595,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       }
     },
     bg(command: string): { id: string; pid: number } {
+      guardPendingTxErrors();
       evictOldBgJobs(host.bgJobs);
       const id = host.nextBgId();
       const proc = Bun.spawn(["sh", "-c", command], {
@@ -2265,6 +2801,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         if (/import call expects/i.test(msg)) {
           throw new SyntaxError(
             `${msg}\n[Tip: Use dynamic await import("./path") or require("./path") instead of static import statements.]`
+          );
+        }
+        if (/Unexpected (?:identifier|token|string)/i.test(msg) && code.includes("`")) {
+          throw new SyntaxError(
+            `${msg}\n[Tip: If editing code/docs containing backticks (\`...\`) or \${...} inside a JS template literal, move the raw block to // @input: name <<'EOF' ... EOF and pass inputs.name.]`
           );
         }
         throw compileErr;
