@@ -4,13 +4,13 @@ A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `fu
 
 ## What's Included
 
-- **`server.ts` + `runner.ts` (`codemode` MCP server):** Thin MCP stdio host that hot-reloads local `./runner.ts` on `mtime` changes (eliminating stale-process errors across long-lived threads while keeping `state` and `bgJobs` alive). Runs async JS/TS in Bun inside a shadow-safe `{ ... }` scope with `process.chdir(cwd)`, a `150s` soft script deadline (below AGY's 180s MCP timeout), abort-safe `shAsync` pipe cleanup, and `30s` default `fetch` timeouts:
-  - **Read & structural slice:** `read(path, start|{start?,end?,noTests?}, end?)`, `readMany(paths, {noTests?})` (formatted `string`), `outline(path)` (symbol line map for Rust, TS/JS, C/C++, Go, Python), `readSymbol(path, name)` (exact symbol body)
-  - **Search:** `glob(pattern)`, `grep(pattern, path?)` (string or `RegExp`, auto-literal `rg -F` fallback)
-  - **Atomic mutation:** `write(path, content)`, `edit(path, targetOrRegex, replacement, { all? })` (with whitespace-mismatch & ±3-line context diagnostics), `await tx(() => { ... })` (atomic multi-file rollback on error)
-  - **Shell & background jobs:** `sh(cmd, { maxChars?, timeoutMs? })` and `shAsync(cmd, ...)` keep full untruncated output in JS memory (up to 4 MB unless `maxChars` is set) so `JSON.parse()`/filtering/`state` never break, while raw-formatting `[exit N]` and auto-bounding at the 9.8 KB MCP return boundary; plus cursor-based `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` (ring-buffered, cleaned up on exit)
-  - **Session state & raw inputs:** `state` (bounded per-`cwd` persistent object; `state._last` holds last truncated full output), OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks (`inputs.<name>`)
-  - **Runtime:** `Bun`, `fs`, `path`, `require`, `cwd`
+- **`server.ts` + `runner.ts` (`codemode` MCP server, `v0.9.7`):** Thin MCP stdio host that hot-reloads local `./runner.ts` on `mtime` changes (eliminating stale-process errors across long-lived threads while keeping `state` and `bgJobs` alive). Runs async JS/TS in Bun inside a shadow-safe `{ ... }` scope with `process.chdir(cwd)`, lazy TypeScript transpilation via built-in `Bun.Transpiler`, `cwd`-relative `require()` and dynamic `import()`, a `150s` soft script deadline (below AGY's 180s MCP timeout), abort-safe `shAsync` pipe cleanup, and `30s` default `fetch` timeouts:
+  - **Read & structural slice:** `read(path, start|{start?,end?,noTests?}, end?)` (directory-safe, `Did you mean:` sibling hints on `ENOENT`), `readMany(paths, {noTests?, maxLines?})` (fair-share bounded formatted `string`), `outline(path)` (symbol line map for Rust, TS/JS including multi-line arrows & class methods, C/C++, Go, Python), `readSymbol(path, name)` (exact, substring, and qualified `Owner::member` / `Owner.member` symbol lookup with token-ranked suggestions)
+  - **Search:** `glob(pattern)`, `grep(pattern, path?, {context?, filesOnly?, maxMatches?})` (string or `RegExp`, auto-literal `rg -F` fallback)
+  - **Atomic mutation:** `write(path, content)`, `edit(path, targetOrRegex, replacement, { all? })` (unique indent-shift auto-reindent, whitespace-mismatch & ±3-line context diagnostics), `splice(path, startLine, endLine, replacement, expect?)`, `await tx(() => { ... })` (atomic multi-file rollback on error)
+  - **Shell & async fan-out:** `sh(cmd, { stdin?, maxChars?, timeoutMs?, env? })` and `shAsync(cmd, ...)` keep full untruncated output in JS memory (up to 4 MB unless `maxChars` is set), expose `.code` / `.exitCode` / `.status` / `.ok` / `.json()` / `.lines()` plus string methods, coerce `ShResult` in `stdin`/`write`/`edit`/`splice`, and auto-bound MCP output under 9,800 UTF-8 bytes (strictly below AGY's 10,240B ceiling); plus `await mapAsync(items, fn, concurrency=8)` and cursor-based `bg(cmd)` / `await bgRead(id, { waitMs? })` / `bgKill(id)` (ring-buffered, cleaned up on exit)
+  - **Session state & raw inputs:** `state` (bounded per-`cwd` persistent object; `state._last` holds last truncated full output; `state._ret` holds last return value), OpenCode-style `// @input: name <<'EOF'` raw heredoc blocks (`inputs.<name>`)
+  - **Runtime:** `Bun`, `fs`, `path`, `require`, dynamic `import()` (bound to `cwd`), `fetch` (30s timeout), `console` (`log`/`table`/`info`/`warn`/`error`/`time`), `cwd`
 - **`hooks/session-start.ts` (`SessionStart` hook):** Injects a compact, cache-safe `[Workspace Map]` once at session start (full tracked file list for repos ≤65 files; directory counts + root files for monorepos; top-level listing for non-git directories).
 - **`bin/bun-exec.sh`:** Hardened bootstrapper that locates `bun` across common paths (`~/.bun/bin`, Homebrew, `/usr/local/bin`). If missing, it downloads a **pinned** Bun release (`v1.4.5`) directly from GitHub Releases over HTTPS/TLS 1.2+, **verifies its hardcoded SHA-256 checksum** before extracting only the `bun` binary (never `curl | bash`), and keeps MCP JSON-RPC `stdout` clean. Set `NEON_CODEMODE_NO_AUTO_INSTALL=1` to forbid downloads entirely.
 - **`rules/AGENTS.md`:** Pins the `execute` MCP call signature (eliminating lazy schema-read turns) and encodes the 2-call recon → apply+verify workflow.
@@ -51,15 +51,35 @@ agy plugin list
 
 Toggle anytime with `agy plugin disable neon-codemode` / `agy plugin enable neon-codemode`.
 
-## Benchmark Summary (Gemini 4 Neon High)
+## Benchmark Summary (`gemini-4-neon-high`)
 
-Measured across a 4-task TypeScript/Bun suite (multi-file bugfix with noisy logs, 13-site signature refactor, 2,500-line incident log + PII audit, and escaping-heavy Markdown/heredoc feature), 100% deterministic pass rate across all runs:
+Measured on a frozen 4-task TypeScript/Bun suite (multi-file bugfix with noisy logs, 13-site signature refactor, 2,500-line incident log + PII audit, and escaping-heavy Markdown/heredoc feature). Every run below scored **4/4 (100%)** deterministic pass rate.
 
-| Variant | Wall-Clock (4 tasks) | LLM Turns | Tool Calls | Uncached Input | Output Tokens |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Stock AGY baseline | `347.1s` | `28` | `78` | `134.3k` | `19.8k` |
-| Rules + `SessionStart` only (no MCP) | `195.7s` (-44%) | `14` | `13` | `68.9k` | `16.1k` |
-| `neon-codemode` v0.6.0 (2-trial avg) | `154.1s` (-56%, 2.25×) | `13.5` | `9.5` | `50.5k` (-62%) | `12.7k` (-36%) |
-| `neon-codemode` v0.7.0 (prod-hardened) | `156.7s` (-55%, 2.22×) | `13` | `9` | `57.9k` (-57%) | `12.2k` (-39%) |
-| `neon-codemode` v0.8.0 (slice/state/bg/tx) | `148.8s` (-57%, 2.33×) | `14` | `10` | `81.4k` | `12.4k` (-37%) |
-| **`neon-codemode` v0.8.2 (full in-JS `sh` + hot-reload)** | **`136.7s` (-61%, 2.54×)** | **`14`** | **`9`** | **`82.0k`** | **`13.4k` (-32%)** |
+### Fresh Same-Day Head-to-Head (`agy 1.5.25`, Dec 7, 2026)
+
+| Variant | Wall-Clock (4 tasks) | Tool Time | LLM Turns | Tool Calls | Total Input (Uncached + Cached) | Output Tokens |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock AGY `1.5.25` baseline (plugin disabled) | `283.9s` | `224.0s` | `29` | `73` | `534.3k` (`121.6k` + `412.7k`) | `19.4k` |
+| **`neon-codemode v0.9.7` (`agy 1.5.25`)** | **`156.0s` (-45%, 1.82×)** | **`4.5s` (-98%)** | **`12` (-59%)** | **`8` (-89%)** | **`195.9k` (-63%)** (`80.8k` + `115.1k`) | **`15.3k` (-21%)** |
+
+Per-task wall-clock on `agy 1.5.25` (stock → `v0.9.7`):
+- **13-site refactor (`t2`):** `115.1s` (35 tools) → `43.6s` (2 tools) — **-62%**
+- **2,500-line log + code audit (`t3`):** `89.0s` (17 tools) → `43.8s` (2 tools) — **-51%**
+- **Multi-file billing bugfix (`t1`):** `53.8s` (13 tools) → `41.5s` (2 tools) — **-23%**
+- **Small single-feature (`t4`):** `26.1s` (8 tools) → `27.1s` (2 tools) — **+4%** wall-clock (flat on tiny tasks; still cuts turns `5 → 3` and total input `67.4k → 46.5k`)
+
+### Conservative Multi-Run Aggregate & Historical Progression
+
+| Variant | Pass Rate | Wall-Clock | LLM Turns | Tool Calls | Total Input | Uncached Input | Output Tokens |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock AGY baseline (Dec 1, 2026) | `4/4` | `347.1s` | `28` | `78` | `504.7k` | `134.3k` | `19.8k` |
+| Stock AGY `1.5.25` baseline (Dec 7, 2026) | `4/4` | `283.9s` | `29` | `73` | `534.3k` | `121.6k` | `19.4k` |
+| Rules + `SessionStart` only (no MCP) | `4/4` | `259.0s` | `21` | `27` | `346.4k` | `86.9k` | `14.1k` |
+| Native 2-call rules only (no MCP) | `4/4` | `195.7s` | `14` | `13` | `221.1k` | `68.9k` | `16.1k` |
+| **`neon-codemode v0.9.x` Mean (`n=9` runs)** | **`36/36`** | **`162.4s`** | **`12.4`** | **`8.4`** | **`199.5k`** | **`80.3k`** | **`13.7k`** |
+| `neon-codemode v0.9.x` Worst-Case (`n=9`, incl. API spike) | `36/36` | `264.9s` | `14` | `10` | `225.8k` | `92.2k` | `15.3k` |
+
+**Trade-offs & notes:**
+- Stock AGY `1.5.25` sped up wall-clock by 18% vs Dec 1 (`347.1s → 283.9s`), but still uses **73 tool calls**, **29 LLM turns**, and **534.3k input tokens** — codemode's core advantage (batching round-trips and avoiding quadratic prompt re-sends) remains **-89% tools**, **-59% turns**, and **-63% total input tokens**.
+- Tool output characters are higher under codemode (`50.0k` vs `37.8k` on `agy 1.5.25`) because Call 1 intentionally batches reads upfront rather than scattering dozens of tiny tool calls.
+- Live production telemetry across **18,967 calls / 349 threads** (Dec 1–7, 2026): **97.03% success rate** post-`v0.9` (`11,574 / 11,928`), **3.49 ops/call** (`70.4%` multi-op), **0 AGY hard truncations** post-`v0.9` (max `9,956B` vs `10,240B` ceiling).
