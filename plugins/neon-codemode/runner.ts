@@ -485,7 +485,7 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
         openIdx = j;
         break;
       }
-      if (j > i + 25) break;
+      if (j > i + 60) break;
     }
     let end = openIdx;
     for (let j = openIdx + 1; j < lines.length; j++) {
@@ -514,7 +514,7 @@ function isArrowDecl(cleanLines: string[], startIdx: number): boolean {
   let braceDepth = 0;
   let sawOpen = false;
   let afterClose = false;
-  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 25);
+  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 80);
   for (let i = startIdx; i <= maxIdx; i++) {
     const clean = cleanLines[i];
     const startCol = i === startIdx ? clean.indexOf("=") + 1 : 0;
@@ -554,7 +554,7 @@ function isClassMethodDecl(cleanLines: string[], startIdx: number, startCol: num
   let afterParen = false;
   let sawReturnColon = false;
   let prevNonWs = "";
-  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 25);
+  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 80);
   for (let i = startIdx; i <= maxIdx; i++) {
     const clean = cleanLines[i];
     const col0 = i === startIdx ? startCol : 0;
@@ -707,8 +707,12 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
         const topM = trimmed.match(
           /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/
         );
+        const isTsTypeDecl =
+          !topM ||
+          topM[1] !== "type" ||
+          /^(?:export\s+)?(?:declare\s+)?type\s+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:<[^>]*>\s*)?=/.test(trimmed);
         let m: RegExpMatchArray | null = null;
-        if (topM) {
+        if (topM && isTsTypeDecl) {
           matchedName = topM[2];
           const kw = topM[1];
           matchedKind = kw === "class" ? "container" : kw.startsWith("function") ? "fn" : "type";
@@ -1028,10 +1032,29 @@ function safeJson(v: unknown, indent?: number): string {
   }
 }
 
-function compactFormat(v: unknown): string {
+function isDistillableShOutput(text: string): boolean {
+  return (
+    /^diff --git /m.test(text) ||
+    /^error(?:\[E\d+\])?:/m.test(text) ||
+    /^test result:/m.test(text) ||
+    /^\s*Compiling\s+\S+/m.test(text) ||
+    /error TS\d+:/.test(text) ||
+    /^\((?:pass|fail)\)\s+/m.test(text) ||
+    /^FAILED\s+|^===+ FAILURES ===+|^--- FAIL:|^FAIL\t/m.test(text)
+  );
+}
+
+function compactFormat(v: unknown, cwdState?: Record<string, unknown>): string {
   if (typeof v === "string") return v;
   if (v === undefined) return "undefined";
-  if (isShResult(v)) return `[exit ${v.code}]\n${v.output}`;
+  if (isShResult(v)) {
+    if (v.output.length > 5500 && typeof (v as any).summary === "function" && isDistillableShOutput(v.output)) {
+      const distilled = String((v as any).summary(5500));
+      const spillPath = spillOutput(`[exit ${v.code}]\n${v.output}`, cwdState);
+      return `${distilled}\n[Auto-distilled ${v.output.length}c -> ${distilled.length}c; full raw output saved to ${spillPath} & state._last]`;
+    }
+    return `[exit ${v.code}]\n${v.output}`;
+  }
   if (isGrepHitArray(v)) {
     const hasCtx = v.some((h) => (h.before?.length ?? 0) > 0 || (h.after?.length ?? 0) > 0);
     if (!hasCtx) return v.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n");
@@ -1118,7 +1141,7 @@ function fairShareShrinkOnly(sections: OutputSection[], budget: number, sep: str
     .join(sep);
 }
 
-function buildOutputSections(logs: string[], ret: unknown): { sections: OutputSection[]; sep: string } {
+function buildOutputSections(logs: string[], ret: unknown, cwdState?: Record<string, unknown>): { sections: OutputSection[]; sep: string } {
   const sections: OutputSection[] = [];
   for (const log of logs) {
     const sub = splitMultiFileSections(log, 0.45);
@@ -1133,7 +1156,7 @@ function buildOutputSections(logs: string[], ret: unknown): { sections: OutputSe
     } else if (isShResult(ret)) {
       sections.push({ text: compactFormat(ret), headRatio: 0.25 });
     } else if (isGrepHitArray(ret) || ret === null || typeof ret !== "object" || Array.isArray(ret)) {
-      sections.push({ text: compactFormat(ret), headRatio: 0.4 });
+      sections.push({ text: compactFormat(ret, cwdState), headRatio: 0.4 });
     } else {
       for (const [k, v] of Object.entries(ret as Record<string, unknown>)) {
         const formatted = compactFormat(v);
@@ -1152,7 +1175,7 @@ function formatFinalOutput(
   budget = MAX_TOTAL_CHARS,
   cwdState?: Record<string, unknown>
 ): string {
-  const { sections, sep } = buildOutputSections(logs, ret);
+  const { sections, sep } = buildOutputSections(logs, ret, cwdState);
   const bodyFull = sections.map((s) => s.text).join(sep);
   const full = [bodyFull, footer].filter(Boolean).join("\n\n") || "(ok)";
   if (full.length <= budget && Buffer.byteLength(full, "utf8") <= budget) return full;
@@ -1952,7 +1975,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     fetch: safeFetch,
     read(
       relPath: string,
-      startOrOpts?: number | { start?: number; end?: number; noTests?: boolean },
+      startOrOpts?: number | { start?: number; end?: number; around?: number; radius?: number; noTests?: boolean },
       endLine?: number
     ): string {
       const abs = resolveSafe(relPath);
@@ -1973,8 +1996,14 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       let end: number | undefined;
       let noTests = false;
       if (typeof startOrOpts === "object" && startOrOpts !== null) {
-        start = startOrOpts.start;
-        end = startOrOpts.end;
+        if (typeof startOrOpts.around === "number") {
+          const rad = Math.max(1, startOrOpts.radius ?? 30);
+          start = Math.max(1, startOrOpts.around - rad);
+          end = startOrOpts.around + rad;
+        } else {
+          start = startOrOpts.start;
+          end = startOrOpts.end;
+        }
         noTests = Boolean(startOrOpts.noTests);
       } else {
         start = startOrOpts;
@@ -2166,6 +2195,20 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       };
 
       if (count === 0) {
+        // Transparent CRLF fallback when file uses \r\n and target uses \n
+        if (src.includes("\r\n") && !targetStr.includes("\r\n") && targetStr.includes("\n")) {
+          const crlfTarget = targetStr.replace(/\n/g, "\r\n");
+          const crlfParts = src.split(crlfTarget);
+          const crlfCount = crlfParts.length - 1;
+          if (crlfCount === 1 || (crlfCount > 1 && opts?.all)) {
+            const crlfRep = repStr.replace(/\r?\n/g, "\r\n");
+            snapshotBeforeMutate(abs);
+            const next = opts?.all ? crlfParts.join(crlfRep) : crlfParts[0] + crlfRep + crlfParts.slice(1).join(crlfTarget);
+            fs.writeFileSync(abs, next, "utf8");
+            changed.add(path.relative(cwd, abs));
+            return `edited ${relPath} (${opts?.all ? crlfCount : 1} replacement(s), CRLF)`;
+          }
+        }
         // Safe unique whitespace/indentation-only auto-reindent fallback
         const srcLines = src.split("\n");
         const targetLines = targetStr.split("\n");
@@ -2738,12 +2781,12 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         return compactFormat(data);
       };
       return {
-        log: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
-        info: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
-        debug: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x)).join(" ")),
-        dir: (v: unknown) => logs.push(compactFormat(v)),
-        error: (...a: unknown[]) => logs.push("[err] " + a.map((x) => compactFormat(x)).join(" ")),
-        warn: (...a: unknown[]) => logs.push("[warn] " + a.map((x) => compactFormat(x)).join(" ")),
+        log: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x, cwdState)).join(" ")),
+        info: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x, cwdState)).join(" ")),
+        debug: (...a: unknown[]) => logs.push(a.map((x) => compactFormat(x, cwdState)).join(" ")),
+        dir: (v: unknown) => logs.push(compactFormat(v, cwdState)),
+        error: (...a: unknown[]) => logs.push("[err] " + a.map((x) => compactFormat(x, cwdState)).join(" ")),
+        warn: (...a: unknown[]) => logs.push("[warn] " + a.map((x) => compactFormat(x, cwdState)).join(" ")),
         table: (data: unknown, cols?: string[]) => logs.push(formatTable(data, cols)),
         assert: (cond: unknown, ...a: unknown[]) => {
           if (!cond) logs.push("[assert] " + (a.length ? a.map((x) => compactFormat(x)).join(" ") : "Assertion failed"));
