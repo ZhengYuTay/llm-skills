@@ -14,4 +14,3 @@ Prefer `codemode` `execute` over one-by-one `read_file`/`edit_file`/`write_file`
 1. **Call 1 (Focused Recon):** Use `[Workspace Map]` + `skeleton()`/`readSymbol()`/`readMany()`/`grep(..., {context})` and parallel `shAsync`/`mapAsync` checks in one call. Stash large parsed datasets in `state`.
 2. **Call 2 (Apply + Verify):** Use `applyEdits(...)` or `await tx(...)` (`editSymbol()`/`splice()`/`edit(..., { near })`) and run verification with `.summary()` in the same call. Stop once verification passes.
 3. **Long builds/deploys (>60s):** Use native `run_command` (reactive wakeup) or `bg()`/`bgRead()` instead of blocking `sh()` (180s MCP timeout).
-4. **Ultra-terse final reply:** 2–3 short bullets (<60 words).
