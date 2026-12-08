@@ -2814,7 +2814,50 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const origStdoutWrite = process.stdout.write;
+  const origStderrWrite = process.stderr.write;
+  let stdoutLineBuf = "";
+  let stderrLineBuf = "";
+  const makeStreamCapture = (isErrStream: boolean) => {
+    return (chunk: any, encodingOrCb?: any, cb?: any): boolean => {
+      const encoding = typeof encodingOrCb === "string" ? (encodingOrCb as BufferEncoding) : "utf8";
+      const callback = typeof encodingOrCb === "function" ? encodingOrCb : typeof cb === "function" ? cb : undefined;
+      const text =
+        typeof chunk === "string"
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString(encoding)
+            : ArrayBuffer.isView(chunk)
+              ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(encoding)
+              : String(chunk);
+      if (isErrStream) {
+        stderrLineBuf += text;
+        const parts = stderrLineBuf.split("\n");
+        stderrLineBuf = parts.pop() ?? "";
+        for (const p of parts) logs.push("[stderr] " + p);
+      } else {
+        stdoutLineBuf += text;
+        const parts = stdoutLineBuf.split("\n");
+        stdoutLineBuf = parts.pop() ?? "";
+        for (const p of parts) logs.push(p);
+      }
+      if (callback) callback();
+      return true;
+    };
+  };
+  const flushStreamBufs = () => {
+    if (stdoutLineBuf) {
+      logs.push(stdoutLineBuf);
+      stdoutLineBuf = "";
+    }
+    if (stderrLineBuf) {
+      logs.push("[stderr] " + stderrLineBuf);
+      stderrLineBuf = "";
+    }
+  };
   try {
+    (process.stdout as any).write = makeStreamCapture(false);
+    (process.stderr as any).write = makeStreamCapture(true);
     process.chdir(cwd);
     let fn: (...args: unknown[]) => Promise<unknown>;
     const execCode = rewriteDynamicImports(code);
@@ -2846,7 +2889,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             `${msg}\n[Tip: Use dynamic await import("./path") or require("./path") instead of static import statements.]`
           );
         }
-        if (/Unexpected (?:identifier|token|string)/i.test(msg) && code.includes("`")) {
+        if (/(?:Unexpected (?:identifier|token|string)|No identifiers allowed directly after numeric literal)/i.test(msg) && code.includes("`")) {
           throw new SyntaxError(
             `${msg}\n[Tip: If editing code/docs containing backticks (\`...\`) or \${...} inside a JS template literal, move the raw block to // @input: name <<'EOF' ... EOF and pass inputs.name.]`
           );
@@ -2867,18 +2910,22 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }, SCRIPT_DEADLINE_MS);
       }),
     ]);
+    flushStreamBufs();
     if (ret !== undefined) cwdState._ret = ret;
     pruneCwdState(cwdState);
     const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
     const text = formatFinalOutput(logs, ret, footer, MAX_TOTAL_CHARS, cwdState);
     return { isError: false, text };
   } catch (err: any) {
+    flushStreamBufs();
     const parts: string[] = [];
     if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));
     parts.push(`Error: ${err?.stack || err?.message || String(err)}`);
     if (changed.size > 0) parts.push(`[Changed files before error: ${[...changed].sort().join(", ")}]`);
     return { isError: true, text: boundUtf8Bytes(headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState), MAX_TOTAL_CHARS) };
   } finally {
+    (process.stdout as any).write = origStdoutWrite;
+    (process.stderr as any).write = origStderrWrite;
     if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     try {
       process.chdir(origCwd);

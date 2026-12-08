@@ -50,8 +50,15 @@ async function getRunner(): Promise<typeof import("./runner.ts")> {
   return mod;
 }
 
+// Reserve real process.stdout exclusively for MCP JSON-RPC frames so user scripts
+// or imported modules calling process.stdout.write() can never corrupt the protocol stream.
+const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+(process.stdout as any).write = (chunk: any, encodingOrCb?: any, cb?: any): boolean => {
+  return (process.stderr.write as any)(chunk, encodingOrCb, cb);
+};
+
 function send(msg: Record<string, unknown>) {
-  process.stdout.write(JSON.stringify(msg) + "\n");
+  rawStdoutWrite(JSON.stringify(msg) + "\n");
 }
 
 const TOOL_DEF = {
@@ -95,7 +102,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "1.0.2" },
+            serverInfo: { name: "neon-codemode", version: "1.0.3" },
           },
         });
       } else if (method === "notifications/initialized") {
