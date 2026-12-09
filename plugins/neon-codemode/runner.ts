@@ -1019,6 +1019,74 @@ function isShResult(v: unknown): v is { code: number; output: string } {
   return typeof v === "object" && v !== null && Boolean((v as any)[SH_RESULT_BRAND]);
 }
 
+function unwrapShData(v: unknown): any {
+  if (typeof v === "string" || v === null || v === undefined || typeof v !== "object") return v;
+  if (isShResult(v)) return v.output;
+  if (v instanceof String) return v.valueOf();
+  return v;
+}
+
+const safeFsPromises: typeof fs.promises = new Proxy(fs.promises, {
+  get(target, prop, receiver) {
+    if (prop === "writeFile") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.writeFile as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    if (prop === "appendFile") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.appendFile as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    const val = Reflect.get(target, prop, receiver);
+    return typeof val === "function" ? val.bind(target) : val;
+  },
+});
+
+const safeFs: typeof fs = new Proxy(fs, {
+  get(target, prop, receiver) {
+    if (prop === "promises") return safeFsPromises;
+    if (prop === "writeFileSync") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.writeFileSync as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    if (prop === "appendFileSync") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.appendFileSync as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    if (prop === "writeFile") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.writeFile as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    if (prop === "appendFile") {
+      return (file: any, data: any, ...rest: any[]) =>
+        (target.appendFile as any)(unwrapShData(file), unwrapShData(data), ...rest);
+    }
+    if (prop === "writeSync") {
+      return (fd: any, data: any, ...rest: any[]) =>
+        (target.writeSync as any)(fd, unwrapShData(data), ...rest);
+    }
+    if (prop === "write") {
+      return (fd: any, data: any, ...rest: any[]) =>
+        (target.write as any)(fd, unwrapShData(data), ...rest);
+    }
+    const val = Reflect.get(target, prop, receiver);
+    return typeof val === "function" ? val.bind(target) : val;
+  },
+});
+
+const safeFsModule = new Proxy(safeFs as any, {
+  get(target, prop, receiver) {
+    if (prop === "default") return safeFs;
+    return Reflect.get(target, prop, receiver);
+  },
+});
+
+const safeFsPromisesModule = new Proxy(safeFsPromises as any, {
+  get(target, prop, receiver) {
+    if (prop === "default") return safeFsPromises;
+    return Reflect.get(target, prop, receiver);
+  },
+});
+
 function safeJson(v: unknown, indent?: number): string {
   try {
     const s = JSON.stringify(
@@ -1897,7 +1965,20 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   const logs: string[] = [];
   const changed = new Set<string>();
   const resolveSafe = (rel: string) => path.resolve(cwd, rel);
-  const userRequire = createRequire(path.join(cwd, "package.json"));
+  const baseRequire = createRequire(path.join(cwd, "package.json"));
+  const userRequire = Object.assign(
+    (id: string) => {
+      if (id === "fs" || id === "node:fs") return safeFs;
+      if (id === "fs/promises" || id === "node:fs/promises") return safeFsPromises;
+      return baseRequire(id);
+    },
+    {
+      resolve: baseRequire.resolve,
+      cache: baseRequire.cache,
+      main: baseRequire.main,
+      extensions: (baseRequire as any).extensions,
+    }
+  );
 
   const scriptDeadline = Date.now() + SCRIPT_DEADLINE_MS;
   const scriptAbort = new AbortController();
@@ -1949,11 +2030,13 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     cwd,
     state: cwdState,
     inputs,
-    fs,
+    fs: safeFs,
     path,
     Bun,
     require: userRequire,
     __codemodeImport(specifier: unknown, options?: unknown) {
+      if (specifier === "fs" || specifier === "node:fs") return Promise.resolve(safeFsModule);
+      if (specifier === "fs/promises" || specifier === "node:fs/promises") return Promise.resolve(safeFsPromisesModule);
       if (
         typeof specifier === "string" &&
         specifier.length > 0 &&
