@@ -15,12 +15,21 @@ const host: HostContext = {
 function killAllBgJobs() {
   for (const job of bgJobs.values()) {
     if (job.running) {
-      try {
-        job.proc.kill("SIGKILL");
-      } catch {
+      let killedGroup = false;
+      if (job.detached && process.platform !== "win32" && job.pid > 0) {
         try {
-          job.proc.kill();
+          process.kill(-job.pid, "SIGKILL");
+          killedGroup = true;
         } catch {}
+      }
+      if (!killedGroup) {
+        try {
+          job.proc.kill("SIGKILL");
+        } catch {
+          try {
+            job.proc.kill();
+          } catch {}
+        }
       }
     }
   }
@@ -102,7 +111,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "1.0.4" },
+            serverInfo: { name: "neon-codemode", version: "1.0.5" },
           },
         });
       } else if (method === "notifications/initialized") {

@@ -8,6 +8,7 @@ export interface BgJob {
   id: string;
   pid: number;
   proc: ReturnType<typeof Bun.spawn>;
+  detached?: boolean;
   chunks: string;
   cursor: number;
   totalBytes: number;
@@ -2724,15 +2725,18 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       guardPendingTxErrors();
       evictOldBgJobs(host.bgJobs);
       const id = host.nextBgId();
+      const isPosix = process.platform !== "win32";
       const proc = Bun.spawn(["sh", "-c", command], {
         cwd,
         stdout: "pipe",
         stderr: "pipe",
-      });
+        ...(isPosix ? { detached: true } : {}),
+      } as Parameters<typeof Bun.spawn>[1]);
       const job: BgJob = {
         id,
         pid: proc.pid,
         proc,
+        detached: isPosix,
         chunks: "",
         cursor: 0,
         totalBytes: 0,
@@ -2767,7 +2771,13 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
 
       return { id, pid: proc.pid };
     },
-    async bgRead(id: string, opts?: { waitMs?: number; maxChars?: number }) {
+    async bgRead(idOrJob: string | { id: string }, opts?: { waitMs?: number; maxChars?: number }) {
+      const id =
+        typeof idOrJob === "string"
+          ? idOrJob
+          : idOrJob && typeof idOrJob === "object" && typeof idOrJob.id === "string"
+            ? idOrJob.id
+            : String(idOrJob);
       const job = host.bgJobs.get(id);
       if (!job) throw new Error(`bgRead(${id}): unknown job id`);
       const waitMs = Math.min(30_000, remainingMs(), Math.max(0, opts?.waitMs ?? 5000));
@@ -2796,24 +2806,46 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
 
       const delta = job.chunks.slice(job.cursor);
       job.cursor = job.chunks.length;
-      return {
+      const out = headTail(delta, maxC, 0.3, true, cwdState);
+      const res: any = {
         id: job.id,
         running: job.running,
         code: job.code,
-        output: headTail(delta, maxC, 0.3, true, cwdState),
+        output: out,
         totalBytes: job.totalBytes,
       };
+      Object.defineProperties(res, {
+        toString: { value: () => out, enumerable: false },
+        valueOf: { value: () => out, enumerable: false },
+        [Symbol.toPrimitive]: { value: () => out, enumerable: false },
+      });
+      return res;
     },
-    bgKill(id: string): { id: string; killed: boolean } {
+    bgKill(idOrJob: string | { id: string }): { id: string; killed: boolean } {
+      const id =
+        typeof idOrJob === "string"
+          ? idOrJob
+          : idOrJob && typeof idOrJob === "object" && typeof idOrJob.id === "string"
+            ? idOrJob.id
+            : String(idOrJob);
       const job = host.bgJobs.get(id);
       if (!job) return { id, killed: false };
       if (job.running) {
-        try {
-          job.proc.kill("SIGKILL");
-        } catch {
+        let killedGroup = false;
+        if (job.detached && process.platform !== "win32" && job.pid > 0) {
           try {
-            job.proc.kill();
+            process.kill(-job.pid, "SIGKILL");
+            killedGroup = true;
           } catch {}
+        }
+        if (!killedGroup) {
+          try {
+            job.proc.kill("SIGKILL");
+          } catch {
+            try {
+              job.proc.kill();
+            } catch {}
+          }
         }
       }
       return { id, killed: true };
