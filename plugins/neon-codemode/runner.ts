@@ -34,6 +34,49 @@ const MAX_STATE_CWDS = 12;
 const MAX_STATE_KEYS = 32;
 const MAX_LAST_SPILL_CHARS = 2 * 1024 * 1024;
 const MAX_BG_JOBS = 16;
+
+function clipDiagnosticPreview(raw: string, maxChars = 480, headChars = 180, tailChars = 280): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "<empty>";
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, headChars)}\n...\n${trimmed.slice(-tailChars)}`;
+}
+
+const safeJSON = new Proxy(globalThis.JSON, {
+  get(target, prop, receiver) {
+    if (prop === "parse") {
+      return function parse(text: unknown, reviver?: (this: any, key: string, value: any) => any) {
+        try {
+          return target.parse(text as string, reviver);
+        } catch (err: any) {
+          if (err instanceof SyntaxError) {
+            let s: string;
+            try {
+              s = typeof text === "string" ? text : text === undefined ? "undefined" : text === null ? "null" : String(text);
+            } catch {
+              s = "<unstringifiable>";
+            }
+            const trimmed = s.trim();
+            const exitTag =
+              text &&
+              typeof text === "object" &&
+              (text as any)[SH_RESULT_BRAND] &&
+              typeof (text as any).code === "number" &&
+              (text as any).code !== 0
+                ? `exit ${(text as any).code}, `
+                : "";
+            throw new SyntaxError(
+              `${err.message}\n[JSON.parse input (${exitTag}${trimmed.length} chars): ${clipDiagnosticPreview(s)}]`
+            );
+          }
+          throw err;
+        }
+      };
+    }
+    const val = Reflect.get(target, prop, receiver);
+    return typeof val === "function" ? val.bind(target) : val;
+  },
+});
 const MAX_BG_BUFFER_CHARS = 512 * 1024;
 
 function getCwdState(stateByCwd: Map<string, Record<string, unknown>>, cwd: string): Record<string, unknown> {
@@ -1467,7 +1510,8 @@ function buildShResult(
     json: {
       value: () => {
         if (code !== 0) {
-          const detail = (stderrRaw || stdoutRaw).trim().slice(0, 400);
+          const rawErr = (stderrRaw || stdoutRaw).trim();
+          const detail = rawErr ? clipDiagnosticPreview(rawErr) : "";
           throw new Error(`sh.json(): command exited with code ${code}${detail ? `: ${detail}` : ""}`);
         }
         const trimmed = stdoutRaw.trim();
@@ -1489,7 +1533,7 @@ function buildShResult(
             }
           }
           throw new Error(
-            `sh.json(): invalid JSON (${firstErr?.message || String(firstErr)}). stdout: ${trimmed.slice(0, 260)}`
+            `sh.json(): invalid JSON (${firstErr?.message || String(firstErr)}). stdout: ${clipDiagnosticPreview(trimmed, 420, 160, 240)}`
           );
         }
       },
@@ -2922,6 +2966,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         countReset: (label = "default") => { counts.delete(String(label)); },
       };
     })(),
+    JSON: safeJSON,
   };
 
   const keys = Object.keys(helpers);
