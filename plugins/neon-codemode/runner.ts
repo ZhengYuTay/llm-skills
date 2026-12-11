@@ -360,8 +360,12 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
             i += m[0].length - 1;
             prevNonWs = "'";
             prevWord = "";
+            continue;
           }
-          // Otherwise it's a Rust lifetime ('a, '_, 'static) — not a quote!
+          // Otherwise it's a Rust lifetime ('a, '_, 'static) — preserve it without entering quote mode!
+          out += ch;
+          prevNonWs = "'";
+          prevWord = "";
           continue;
         }
         if (isC && i > 0 && /[0-9a-fA-F]/.test(line[i - 1]) && /[0-9a-fA-F]/.test(next)) {
@@ -667,6 +671,101 @@ function isClassMethodDecl(cleanLines: string[], startIdx: number, startCol: num
   return false;
 }
 
+function parseRustImplOwner(cleanLines: string[], startIdx: number): string | null {
+  const first = cleanLines[startIdx].trim();
+  if (!/^(?:unsafe\s+)?impl(?:\s|<|$)/.test(first)) return null;
+
+  let header = "";
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let foundBrace = false;
+  const maxIdx = Math.min(cleanLines.length - 1, startIdx + 12);
+  for (let i = startIdx; i <= maxIdx; i++) {
+    const line = cleanLines[i];
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (parenDepth === 0 && ch === "<") angleDepth++;
+      else if (parenDepth === 0 && ch === ">" && line[j - 1] !== "-" && line[j - 1] !== "=") {
+        angleDepth = Math.max(0, angleDepth - 1);
+      } else if (parenDepth === 0 && angleDepth === 0) {
+        if (ch === "{") {
+          foundBrace = true;
+          break;
+        }
+        if (ch === ";") return null;
+      }
+      header += ch;
+    }
+    if (foundBrace) break;
+    header += " ";
+  }
+  if (!foundBrace) return null;
+
+  let rest = header.trim().replace(/^(?:unsafe\s+)?impl\b/, "").trim();
+  // Skip impl-level generic parameter list: impl<'a, T: Into<Vec<u8>>>
+  if (rest.startsWith("<")) {
+    let d = 0;
+    let end = -1;
+    for (let j = 0; j < rest.length; j++) {
+      if (rest[j] === "<") d++;
+      else if (rest[j] === ">" && rest[j - 1] !== "-" && rest[j - 1] !== "=") {
+        d--;
+        if (d === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) return null;
+    rest = rest.slice(end + 1).trim();
+  }
+
+  // Strip top-level `where ...` clause and split on top-level `for` keyword
+  let wherePos = -1;
+  let forPos = -1;
+  angleDepth = 0;
+  parenDepth = 0;
+  for (let j = 0; j < rest.length; j++) {
+    const ch = rest[j];
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (parenDepth === 0 && ch === "<") angleDepth++;
+    else if (parenDepth === 0 && ch === ">" && rest[j - 1] !== "-" && rest[j - 1] !== "=") {
+      angleDepth = Math.max(0, angleDepth - 1);
+    } else if (parenDepth === 0 && angleDepth === 0) {
+      const prevOk = j === 0 || !/[A-Za-z0-9_]/.test(rest[j - 1]);
+      if (prevOk && rest.startsWith("where", j) && (j + 5 === rest.length || !/[A-Za-z0-9_]/.test(rest[j + 5]))) {
+        wherePos = j;
+        break;
+      }
+      if (forPos === -1 && prevOk && rest.startsWith("for", j) && (j + 3 === rest.length || !/[A-Za-z0-9_]/.test(rest[j + 3]))) {
+        forPos = j;
+      }
+    }
+  }
+  if (wherePos !== -1) rest = rest.slice(0, wherePos).trim();
+  let target = forPos !== -1 && (wherePos === -1 || forPos < wherePos) ? rest.slice(forPos + 3).trim() : rest.trim();
+
+  // Strip leading reference/pointer/const/mut/lifetime qualifiers (e.g., &'a mut Foo<'a>, *const Bar)
+  while (true) {
+    const next = target
+      .replace(/^&\s*/, "")
+      .replace(/^\*\s*(?:const|mut)\s+/, "")
+      .replace(/^'[A-Za-z_][A-Za-z0-9_]*\s+/, "")
+      .replace(/^(?:mut|dyn)\s+/, "")
+      .trim();
+    if (next === target) break;
+    target = next;
+  }
+
+  const pathMatch = target.match(/^([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)/);
+  if (!pathMatch) return null;
+  const owner = pathMatch[1].split("::").pop() || "";
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(owner) ? owner : null;
+}
+
 function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   const items: OutlineItem[] = [];
   const isRust = ext === ".rs";
@@ -695,17 +794,17 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
 
     if (depth <= 1 && hasCode) {
       if (isRust) {
-        const m =
-          trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/) ||
-          trimmed.match(/^(?:unsafe\s+)?(impl)(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s,]*?)(?:\s+for\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?)?\s*(?:\{|where)/);
+        const m = trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/);
         if (m) {
           const kw = m[1];
-          matchedName =
-            kw === "impl"
-              ? ((m[3] || m[2]).trim().split(/[\s<]/)[0].split("::").pop() || "")
-              : m[2];
-          matchedKind =
-            kw === "fn" ? "fn" : kw === "impl" || kw === "trait" || kw === "mod" ? "container" : "type";
+          matchedName = m[2];
+          matchedKind = kw === "fn" ? "fn" : kw === "trait" || kw === "mod" ? "container" : "type";
+        } else {
+          const implOwner = parseRustImplOwner(cleanLines, i);
+          if (implOwner) {
+            matchedName = implOwner;
+            matchedKind = "container";
+          }
         }
       } else if (isGo) {
         const methodM = trimmed.match(/^func\s+\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
