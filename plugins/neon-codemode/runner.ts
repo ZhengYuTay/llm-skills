@@ -57,16 +57,19 @@ const safeJSON = new Proxy(globalThis.JSON, {
               s = "<unstringifiable>";
             }
             const trimmed = s.trim();
+            const isSh = !!(text && typeof text === "object" && (text as any)[SH_RESULT_BRAND]);
             const exitTag =
-              text &&
-              typeof text === "object" &&
-              (text as any)[SH_RESULT_BRAND] &&
-              typeof (text as any).code === "number" &&
-              (text as any).code !== 0
+              isSh && typeof (text as any).code === "number" && (text as any).code !== 0
                 ? `exit ${(text as any).code}, `
                 : "";
+            const cutMatch = s.match(/\[\.\.\. \d+ chars cut[^\]]*\]/);
+            const cutHint = cutMatch
+              ? `\n[Tip: input was truncated in the middle (${cutMatch[0]}). Omit maxChars on sh()/shAsync() (default is 4MB in JS) or use res.json().]`
+              : isSh && (text as any).code === 0 && (text as any).stderr
+                ? `\n[Tip: command exited 0 with stderr output; use res.json() to parse stdout only.]`
+                : "";
             throw new SyntaxError(
-              `${err.message}\n[JSON.parse input (${exitTag}${trimmed.length} chars): ${clipDiagnosticPreview(s)}]`
+              `${err.message}\n[JSON.parse input (${exitTag}${trimmed.length} chars): ${clipDiagnosticPreview(s)}]${cutHint}`
             );
           }
           throw err;
