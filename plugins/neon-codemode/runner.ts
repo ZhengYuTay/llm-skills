@@ -2129,7 +2129,15 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
 
   const scriptDeadline = Date.now() + SCRIPT_DEADLINE_MS;
   const scriptAbort = new AbortController();
-  const remainingMs = () => Math.max(1000, scriptDeadline - Date.now());
+  const remainingMs = () => Math.max(250, scriptDeadline - Date.now());
+  const guardScriptDeadline = () => {
+    if (Date.now() >= scriptDeadline) {
+      scriptAbort.abort();
+      throw new Error(
+        `Script exceeded ${SCRIPT_DEADLINE_MS / 1000}s safety limit (below 180s MCP timeout). Use native run_command or bg()/bgRead() for long builds/deploys.`
+      );
+    }
+  };
 
   // Safe fetch wrapper with default 30s timeout so hung HTTP endpoints never deadlock the MCP server
   const baseFetch = globalThis.fetch;
@@ -2683,6 +2691,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       } else {
         targetPath = relPath;
       }
+      guardScriptDeadline();
       const isRe = pattern instanceof RegExp;
       const pat = isRe ? pattern.source : String(pattern);
       const timeout = Math.min(30_000, remainingMs());
@@ -2693,7 +2702,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         const runRg = (extra: string[]) => {
           const args = [...baseArgs, ...extra, "--", pat];
           if (targetPath) args.push(targetPath);
-          return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, maxBuffer: 10 * 1024 * 1024 });
+          return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 10 * 1024 * 1024 });
         };
         let r = runRg([]);
         if (r.status === 2 && !isRe) r = runRg(["-F"]);
@@ -2708,7 +2717,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       const runRg = (extra: string[]) => {
         const args = [...baseArgs, ...extra, "--", pat];
         if (targetPath) args.push(targetPath);
-        return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, maxBuffer: 10 * 1024 * 1024 });
+        return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 10 * 1024 * 1024 });
       };
       let r = runRg([]);
       if (r.status === 2 && !isRe) {
@@ -2792,6 +2801,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     },
     sh(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
       guardPendingTxErrors();
+      guardScriptDeadline();
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const rawStdin = opts?.stdin;
@@ -2801,20 +2811,29 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           : typeof rawStdin === "string" || ArrayBuffer.isView(rawStdin)
             ? (rawStdin as string | NodeJS.ArrayBufferView)
             : String(rawStdin);
+      const isPosix = process.platform !== "win32";
       const r = spawnSync("sh", ["-c", command], {
         cwd,
         encoding: "utf8",
         timeout: effTimeout,
+        killSignal: "SIGKILL",
+        detached: isPosix,
         maxBuffer: 20 * 1024 * 1024,
         input: inputVal,
         env: opts?.env ? { ...process.env, ...opts.env } : undefined,
       });
       const timedOut = r.error && (r.error as any).code === "ETIMEDOUT";
+      if (timedOut && isPosix && typeof r.pid === "number" && r.pid > 0) {
+        try {
+          process.kill(-r.pid, "SIGKILL");
+        } catch {}
+      }
       const errOut = (r.stderr || "") + (timedOut ? `\n[sh timed out after ${effTimeout}ms; use run_command or bg()/bgRead() for long builds]` : "");
       return buildShResult(timedOut ? 124 : (r.status ?? 1), r.stdout || "", errOut, maxC, cwdState);
     },
     async shAsync(command: string, opts?: { maxChars?: number; timeoutMs?: number; stdin?: string | Uint8Array | { toString(): string }; env?: Record<string, string> }) {
       guardPendingTxErrors();
+      guardScriptDeadline();
       const maxC = opts?.maxChars;
       const effTimeout = Math.min(opts?.timeoutMs ?? DEFAULT_SH_TIMEOUT_MS, remainingMs());
       const rawStdin = opts?.stdin;
@@ -2826,18 +2845,25 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             : ArrayBuffer.isView(rawStdin)
               ? new Uint8Array(rawStdin.buffer, rawStdin.byteOffset, rawStdin.byteLength)
               : new TextEncoder().encode(typeof rawStdin === "string" ? rawStdin : String(rawStdin));
+      const isPosix = process.platform !== "win32";
       const proc = Bun.spawn(["sh", "-c", command], {
         cwd,
         stdout: "pipe",
         stderr: "pipe",
         stdin: stdinVal,
         env: opts?.env ? { ...process.env, ...opts.env } : undefined,
+        detached: isPosix,
       });
       const ac = new AbortController();
       let timedOut = false;
       const killProc = () => {
         timedOut = true;
         ac.abort();
+        if (isPosix && typeof proc.pid === "number" && proc.pid > 0) {
+          try {
+            process.kill(-proc.pid, "SIGKILL");
+          } catch {}
+        }
         try {
           proc.kill("SIGKILL");
         } catch {

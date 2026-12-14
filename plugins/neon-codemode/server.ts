@@ -111,7 +111,7 @@ process.stdin.on("data", (chunk: string) => {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "1.0.8" },
+            serverInfo: { name: "neon-codemode", version: "1.0.9" },
           },
         });
       } else if (method === "notifications/initialized") {
