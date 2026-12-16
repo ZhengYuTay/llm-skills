@@ -2098,6 +2098,13 @@ function rewriteDynamicImports(code: string): string {
   return out;
 }
 
+class ScriptExitSignal {
+  readonly code: number;
+  constructor(code: number) {
+    this.code = code;
+  }
+}
+
 export async function runCode(rawCode: string, workdir: string | undefined, host: HostContext) {
   let cwd: string;
   try {
@@ -2580,6 +2587,9 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }
         return res;
       } catch (err: any) {
+        if (err instanceof ScriptExitSignal && err.code === 0 && activeTxErrors.length === 0) {
+          throw err;
+        }
         for (const [abs, prev] of snaps) {
           try {
             if (prev === null) {
@@ -2591,7 +2601,10 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }
         changed.clear();
         for (const c of changedBefore) changed.add(c);
-        const msg = err?.message || String(err);
+        const msg =
+          err instanceof ScriptExitSignal
+            ? `Script called process.exit(${err.code})`
+            : err?.message || String(err);
         const combinedMsg =
           activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
             ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
@@ -3095,6 +3108,18 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
       };
     })(),
     JSON: safeJSON,
+    process: new Proxy(process, {
+      get(target, prop) {
+        if (prop === "exit") {
+          return (code?: number | string | null) => {
+            const n = code === undefined || code === null ? 0 : Number(code);
+            throw new ScriptExitSignal(Number.isFinite(n) ? n : 1);
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    }),
   };
 
   const keys = Object.keys(helpers);
@@ -3205,6 +3230,20 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     const text = formatFinalOutput(logs, ret, footer, MAX_TOTAL_CHARS, cwdState);
     return { isError: false, text };
   } catch (err: any) {
+    if (err instanceof ScriptExitSignal) {
+      flushStreamBufs();
+      pruneCwdState(cwdState);
+      if (err.code === 0) {
+        const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
+        const text = formatFinalOutput(logs, undefined, footer, MAX_TOTAL_CHARS, cwdState);
+        return { isError: false, text };
+      }
+      const parts: string[] = [];
+      if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));
+      parts.push(`Error: Script called process.exit(${err.code})`);
+      if (changed.size > 0) parts.push(`[Changed files before error: ${[...changed].sort().join(", ")}]`);
+      return { isError: true, text: boundUtf8Bytes(headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState), MAX_TOTAL_CHARS) };
+    }
     flushStreamBufs();
     const parts: string[] = [];
     if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));

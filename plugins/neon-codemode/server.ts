@@ -1,6 +1,6 @@
 import * as path from "path";
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const WORKER_PATH = path.join(import.meta.dir, "worker.ts");
 const MAX_POOL_WORKERS = 12;
 const MAX_STATE_CWDS = 24;
