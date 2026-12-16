@@ -1,66 +1,82 @@
-import * as fs from "fs";
 import * as path from "path";
-import type { BgJob, HostContext } from "./runner.ts";
+
+const VERSION = "1.1.0";
+const WORKER_PATH = path.join(import.meta.dir, "worker.ts");
+const MAX_POOL_WORKERS = 12;
+const MAX_STATE_CWDS = 24;
+const MAX_STATE_KEYS = 64;
+const IDLE_REAP_MS = 180_000;
+const HARD_WATCHDOG_MS = 160_000;
+const BG_USAGE_RE = /\b(?:bg|bgRead|bgKill)\s*\(/;
 
 const stateByCwd = new Map<string, Record<string, unknown>>();
-const bgJobs = new Map<string, BgJob>();
-let bgSeq = 0;
 
-const host: HostContext = {
-  stateByCwd,
-  bgJobs,
-  nextBgId: () => `bg_${++bgSeq}`,
-};
+function resolveStateKey(workdir?: string): string | undefined {
+  if (workdir && workdir.trim()) return path.resolve(workdir);
+  const cur = process.cwd();
+  const idx = cur.indexOf(`${path.sep}.agents${path.sep}`);
+  if (idx > 0) return cur.slice(0, idx);
+  if (cur.includes(`${path.sep}.gemini${path.sep}config${path.sep}plugins`)) {
+    return undefined;
+  }
+  return cur;
+}
 
-function killAllBgJobs() {
-  for (const job of bgJobs.values()) {
-    if (job.running) {
-      let killedGroup = false;
-      if (job.detached && process.platform !== "win32" && job.pid > 0) {
-        try {
-          process.kill(-job.pid, "SIGKILL");
-          killedGroup = true;
-        } catch {}
-      }
-      if (!killedGroup) {
-        try {
-          job.proc.kill("SIGKILL");
-        } catch {
-          try {
-            job.proc.kill();
-          } catch {}
-        }
-      }
+function getOrCreateCwdState(cwdKey: string): Record<string, unknown> {
+  let s = stateByCwd.get(cwdKey);
+  if (s) {
+    stateByCwd.delete(cwdKey);
+    stateByCwd.set(cwdKey, s);
+    return s;
+  }
+  if (stateByCwd.size >= MAX_STATE_CWDS) {
+    const oldest = stateByCwd.keys().next().value;
+    if (oldest !== undefined) stateByCwd.delete(oldest);
+  }
+  s = Object.create(null);
+  stateByCwd.set(cwdKey, s);
+  return s;
+}
+
+function applyStateDiff(
+  cwdKey: string | undefined,
+  stateSet?: Record<string, unknown>,
+  stateDel?: string[]
+) {
+  if (!cwdKey) return;
+  const hasSet = stateSet && Object.keys(stateSet).length > 0;
+  const hasDel = stateDel && stateDel.length > 0;
+  if (!hasSet && !hasDel) return;
+  const s = getOrCreateCwdState(cwdKey);
+  if (stateDel) {
+    for (const k of stateDel) delete s[k];
+  }
+  if (stateSet) {
+    for (const [k, v] of Object.entries(stateSet)) {
+      s[k] = v;
     }
+  }
+  const keys = Object.keys(s);
+  if (keys.length > MAX_STATE_KEYS) {
+    const toDrop = keys.filter((k) => k !== "_last").slice(0, keys.length - MAX_STATE_KEYS);
+    for (const k of toDrop) delete s[k];
   }
 }
 
-process.on("SIGINT", () => {
-  killAllBgJobs();
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  killAllBgJobs();
-  process.exit(0);
-});
-
-// Hot-reload local ./runner.ts whenever its mtime changes so long-lived threads pick up fixes immediately
-// without losing in-memory `state` or `bgJobs`!
-const RUNNER_PATH = path.join(import.meta.dir, "runner.ts");
-let cachedMtime = -1;
-let cachedRunner: typeof import("./runner.ts") | null = null;
-
-async function getRunner(): Promise<typeof import("./runner.ts")> {
-  const mtime = fs.statSync(RUNNER_PATH).mtimeMs;
-  if (cachedRunner && mtime === cachedMtime) return cachedRunner;
-  const mod = (await import(`${RUNNER_PATH}?v=${mtime}`)) as typeof import("./runner.ts");
-  cachedRunner = mod;
-  cachedMtime = mtime;
-  return mod;
+function getStateSnapshot(cwdKey: string | undefined): Record<string, unknown> | undefined {
+  if (!cwdKey) return undefined;
+  const s = stateByCwd.get(cwdKey);
+  if (!s) return undefined;
+  // Refresh LRU order
+  stateByCwd.delete(cwdKey);
+  stateByCwd.set(cwdKey, s);
+  const copy: Record<string, unknown> = {};
+  for (const k of Object.keys(s)) copy[k] = s[k];
+  return copy;
 }
 
-// Reserve real process.stdout exclusively for MCP JSON-RPC frames so user scripts
-// or imported modules calling process.stdout.write() can never corrupt the protocol stream.
+// Reserve real process.stdout exclusively for MCP JSON-RPC frames so nothing
+// can ever corrupt the protocol stream.
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 (process.stdout as any).write = (chunk: any, encodingOrCb?: any, cb?: any): boolean => {
   return (process.stderr.write as any)(chunk, encodingOrCb, cb);
@@ -86,8 +102,319 @@ const TOOL_DEF = {
   },
 };
 
+interface ExecResult {
+  isError: boolean;
+  text: string;
+}
+
+interface PendingJob {
+  reqId: number;
+  code: string;
+  workdir?: string;
+  resolve: (res: ExecResult) => void;
+}
+
+interface ActiveReq {
+  reqId: number;
+  resolve: (res: ExecResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface WorkerSlot {
+  proc: ReturnType<typeof Bun.spawn>;
+  busy: boolean;
+  dead: boolean;
+  isBg: boolean;
+  ready: boolean;
+  readyPromise: Promise<void>;
+  currentReq: ActiveReq | null;
+  lastUsedMs: number;
+  stderrTail: string;
+}
+
+let nextReqId = 0;
+let shuttingDown = false;
+const pool: WorkerSlot[] = [];
+const pendingQueue: PendingJob[] = [];
+let bgSlot: WorkerSlot | null = null;
+let bgQueue: Promise<void> = Promise.resolve();
+const inFlight = new Set<Promise<void>>();
+
+async function drainStderr(slot: WorkerSlot, stream: ReadableStream<Uint8Array> | null | undefined) {
+  if (!stream) return;
+  const reader = stream.getReader();
+  const dec = new TextDecoder();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        slot.stderrTail = (slot.stderrTail + dec.decode(value, { stream: true })).slice(-2048);
+      }
+    }
+  } catch {}
+}
+
+function killWorker(slot: WorkerSlot) {
+  if (slot.dead) return;
+  slot.dead = true;
+  try {
+    slot.proc.send({ type: "shutdown" });
+  } catch {}
+  try {
+    slot.proc.kill("SIGKILL");
+  } catch {}
+}
+
+function removeSlot(slot: WorkerSlot) {
+  if (slot.isBg) {
+    if (bgSlot === slot) bgSlot = null;
+  } else {
+    const idx = pool.indexOf(slot);
+    if (idx !== -1) pool.splice(idx, 1);
+  }
+}
+
+function spawnWorker(isBg: boolean): WorkerSlot {
+  let resolveReady!: () => void;
+  let rejectReady!: (err: Error) => void;
+  const readyPromise = new Promise<void>((res, rej) => {
+    resolveReady = res;
+    rejectReady = rej;
+  });
+
+  const slot: WorkerSlot = {
+    proc: null as any,
+    busy: false,
+    dead: false,
+    isBg,
+    ready: false,
+    readyPromise,
+    currentReq: null,
+    lastUsedMs: Date.now(),
+    stderrTail: "",
+  };
+
+  const proc = Bun.spawn([process.execPath, "run", WORKER_PATH], {
+    cwd: process.cwd(),
+    stdout: "ignore",
+    stderr: "pipe",
+    ipc(msg: any) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ready") {
+        slot.ready = true;
+        resolveReady();
+        return;
+      }
+      if (msg.type === "result") {
+        const cur = slot.currentReq;
+        if (!cur || cur.reqId !== msg.reqId) return;
+        clearTimeout(cur.timer);
+        slot.currentReq = null;
+        slot.busy = false;
+        slot.lastUsedMs = Date.now();
+        applyStateDiff(msg.stateKey, msg.stateSet, msg.stateDel);
+        cur.resolve({ isError: Boolean(msg.isError), text: String(msg.text ?? "") });
+        if (!slot.isBg) pumpPendingQueue();
+      }
+    },
+  });
+
+  slot.proc = proc;
+  drainStderr(slot, proc.stderr as ReadableStream<Uint8Array>);
+
+  proc.exited.then((code) => {
+    slot.dead = true;
+    removeSlot(slot);
+    if (!slot.ready) {
+      rejectReady(new Error(`Worker exited before ready (code ${code})${slot.stderrTail ? `: ${slot.stderrTail.trim()}` : ""}`));
+    }
+    const cur = slot.currentReq;
+    if (cur) {
+      clearTimeout(cur.timer);
+      slot.currentReq = null;
+      slot.busy = false;
+      const tail = slot.stderrTail.trim();
+      cur.resolve({
+        isError: true,
+        text: `Error: Worker exited unexpectedly (code ${code})${tail ? `\n${tail}` : ""}`,
+      });
+    }
+    if (!slot.isBg && !shuttingDown) pumpPendingQueue();
+  });
+
+  if (isBg) {
+    bgSlot = slot;
+  } else {
+    pool.push(slot);
+  }
+  return slot;
+}
+
+function dispatchToSlot(slot: WorkerSlot, job: PendingJob) {
+  slot.busy = true;
+  slot.lastUsedMs = Date.now();
+
+  const run = async () => {
+    try {
+      await slot.readyPromise;
+    } catch (err: any) {
+      slot.busy = false;
+      removeSlot(slot);
+      job.resolve({ isError: true, text: `Error: ${err?.message || String(err)}` });
+      if (!slot.isBg && !shuttingDown) pumpPendingQueue();
+      return;
+    }
+
+    if (slot.dead) {
+      slot.busy = false;
+      job.resolve({ isError: true, text: "Error: Worker died before dispatch" });
+      if (!slot.isBg && !shuttingDown) pumpPendingQueue();
+      return;
+    }
+
+    const stateKey = resolveStateKey(job.workdir);
+    const stateSnapshot = getStateSnapshot(stateKey);
+
+    const timer = setTimeout(() => {
+      if (slot.currentReq?.reqId !== job.reqId) return;
+      slot.currentReq = null;
+      slot.busy = false;
+      killWorker(slot);
+      removeSlot(slot);
+      job.resolve({
+        isError: true,
+        text: `Error: Script exceeded ${HARD_WATCHDOG_MS / 1000}s hard watchdog limit (below 180s MCP timeout). Worker was terminated cleanly; other sessions unaffected. Use native run_command or bg()/bgRead() for long builds/deploys.`,
+      });
+      if (!slot.isBg && !shuttingDown) pumpPendingQueue();
+    }, HARD_WATCHDOG_MS);
+
+    slot.currentReq = { reqId: job.reqId, resolve: job.resolve, timer };
+
+    try {
+      slot.proc.send({
+        type: "run",
+        reqId: job.reqId,
+        code: job.code,
+        workdir: job.workdir,
+        stateKey,
+        stateSnapshot,
+      });
+    } catch (err: any) {
+      clearTimeout(timer);
+      slot.currentReq = null;
+      slot.busy = false;
+      killWorker(slot);
+      removeSlot(slot);
+      job.resolve({ isError: true, text: `Error dispatching to worker: ${err?.message || String(err)}` });
+      if (!slot.isBg && !shuttingDown) pumpPendingQueue();
+    }
+  };
+
+  void run();
+}
+
+function acquirePoolWorker(): WorkerSlot | null {
+  // LIFO for warm cache locality
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const s = pool[i];
+    if (!s.busy && !s.dead) return s;
+  }
+  if (pool.length < MAX_POOL_WORKERS) {
+    return spawnWorker(false);
+  }
+  return null;
+}
+
+function pumpPendingQueue() {
+  while (pendingQueue.length > 0) {
+    const slot = acquirePoolWorker();
+    if (!slot) break;
+    const job = pendingQueue.shift()!;
+    dispatchToSlot(slot, job);
+  }
+}
+
+function prewarmWorker() {
+  if (shuttingDown) return;
+  if (pool.length === 0) {
+    spawnWorker(false);
+  }
+}
+
+function executeInPool(code: string, workdir: string | undefined): Promise<ExecResult> {
+  const reqId = ++nextReqId;
+  if (BG_USAGE_RE.test(code)) {
+    // Route bg()/bgRead()/bgKill() to the dedicated sticky bgWorker so jobs persist
+    // across calls without blocking the normal worker pool.
+    return new Promise<ExecResult>((resolve) => {
+      bgQueue = bgQueue.then(
+        () =>
+          new Promise<void>((done) => {
+            const slot = bgSlot && !bgSlot.dead ? bgSlot : spawnWorker(true);
+            dispatchToSlot(slot, {
+              reqId,
+              code,
+              workdir,
+              resolve: (res) => {
+                resolve(res);
+                done();
+              },
+            });
+          })
+      );
+    });
+  }
+
+  return new Promise<ExecResult>((resolve) => {
+    const job: PendingJob = { reqId, code, workdir, resolve };
+    const slot = acquirePoolWorker();
+    if (slot) {
+      dispatchToSlot(slot, job);
+    } else {
+      pendingQueue.push(job);
+    }
+  });
+}
+
+// Periodically reap excess idle pool workers while keeping 1 warm worker ready.
+const reapTimer = setInterval(() => {
+  const now = Date.now();
+  let idleCount = 0;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const s = pool[i];
+    if (!s.busy && !s.dead) {
+      idleCount++;
+      if (idleCount > 1 && now - s.lastUsedMs > IDLE_REAP_MS) {
+        killWorker(s);
+        pool.splice(i, 1);
+      }
+    }
+  }
+}, 60_000);
+(reapTimer as any).unref?.();
+
+function killAllWorkers() {
+  shuttingDown = true;
+  clearInterval(reapTimer);
+  for (const s of [...pool]) killWorker(s);
+  pool.length = 0;
+  if (bgSlot) {
+    killWorker(bgSlot);
+    bgSlot = null;
+  }
+}
+
+process.on("SIGINT", () => {
+  killAllWorkers();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  killAllWorkers();
+  process.exit(0);
+});
+
 let buf = "";
-let queue: Promise<void> = Promise.resolve();
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk: string) => {
   buf += chunk;
@@ -102,36 +429,36 @@ process.stdin.on("data", (chunk: string) => {
     } catch {
       continue;
     }
-    queue = queue.then(async () => {
-      const { id, method, params } = req;
-      if (method === "initialize") {
+
+    const { id, method, params } = req;
+    if (method === "initialize") {
+      prewarmWorker();
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: params?.protocolVersion || "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "neon-codemode", version: VERSION },
+        },
+      });
+    } else if (method === "notifications/initialized") {
+      // no-op
+    } else if (method === "ping") {
+      send({ jsonrpc: "2.0", id, result: {} });
+    } else if (method === "tools/list") {
+      send({ jsonrpc: "2.0", id, result: { tools: [TOOL_DEF] } });
+    } else if (method === "tools/call") {
+      if (params?.name !== "execute") {
         send({
           jsonrpc: "2.0",
           id,
-          result: {
-            protocolVersion: params?.protocolVersion || "2024-11-05",
-            capabilities: { tools: {} },
-            serverInfo: { name: "neon-codemode", version: "1.0.9" },
-          },
+          result: { isError: true, content: [{ type: "text", text: `Unknown tool: ${params?.name}` }] },
         });
-      } else if (method === "notifications/initialized") {
-        // no-op
-      } else if (method === "ping") {
-        send({ jsonrpc: "2.0", id, result: {} });
-      } else if (method === "tools/list") {
-        send({ jsonrpc: "2.0", id, result: { tools: [TOOL_DEF] } });
-      } else if (method === "tools/call") {
-        if (params?.name !== "execute") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            result: { isError: true, content: [{ type: "text", text: `Unknown tool: ${params?.name}` }] },
-          });
-          return;
-        }
-        try {
-          const runner = await getRunner();
-          const res = await runner.runCode(params?.arguments?.code || "", params?.arguments?.cwd, host);
+        continue;
+      }
+      const p = executeInPool(params?.arguments?.code || "", params?.arguments?.cwd)
+        .then((res) => {
           send({
             jsonrpc: "2.0",
             id,
@@ -140,29 +467,34 @@ process.stdin.on("data", (chunk: string) => {
               content: [{ type: "text", text: res.text }],
             },
           });
-        } catch (err: any) {
+        })
+        .catch((err: any) => {
           send({
             jsonrpc: "2.0",
             id,
             result: {
               isError: true,
-              content: [{ type: "text", text: `Error loading runner: ${err?.message || String(err)}` }],
+              content: [{ type: "text", text: `Error executing script: ${err?.message || String(err)}` }],
             },
           });
-        }
-      } else if (id !== undefined) {
-        send({
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
+        })
+        .finally(() => {
+          inFlight.delete(p);
         });
-      }
-    });
+      inFlight.add(p);
+    } else if (id !== undefined) {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      });
+    }
   }
 });
+
 process.stdin.on("end", () => {
-  queue.then(() => {
-    killAllBgJobs();
+  Promise.allSettled([...inFlight]).then(() => {
+    killAllWorkers();
     process.exit(0);
   });
 });
