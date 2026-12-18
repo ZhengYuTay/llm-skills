@@ -29,6 +29,7 @@ const DEFAULT_SH_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const SCRIPT_DEADLINE_MS = 150_000; // Strictly below AGY's 180s MCP timeout
 const SH_RESULT_BRAND = Symbol("shResult");
+const SH_STDOUT_RAW = Symbol("shStdoutRaw");
 
 const MAX_STATE_CWDS = 12;
 const MAX_STATE_KEYS = 32;
@@ -46,6 +47,17 @@ const safeJSON = new Proxy(globalThis.JSON, {
   get(target, prop, receiver) {
     if (prop === "parse") {
       return function parse(text: unknown, reviver?: (this: any, key: string, value: any) => any) {
+        const isSh = !!(text && typeof text === "object" && (text as any)[SH_RESULT_BRAND]);
+        if (isSh && (text as any).code === 0) {
+          const rawStdout = (text as any)[SH_STDOUT_RAW];
+          if (typeof rawStdout === "string" && rawStdout.trim().length > 0) {
+            try {
+              return target.parse(rawStdout, reviver);
+            } catch {
+              // Fall through to standard parse + rich diagnostic below
+            }
+          }
+        }
         try {
           return target.parse(text as string, reviver);
         } catch (err: any) {
@@ -57,17 +69,22 @@ const safeJSON = new Proxy(globalThis.JSON, {
               s = "<unstringifiable>";
             }
             const trimmed = s.trim();
-            const isSh = !!(text && typeof text === "object" && (text as any)[SH_RESULT_BRAND]);
             const exitTag =
               isSh && typeof (text as any).code === "number" && (text as any).code !== 0
                 ? `exit ${(text as any).code}, `
                 : "";
             const cutMatch = s.match(/\[\.\.\. \d+ chars cut[^\]]*\]/);
+            const hasTrailingWarn =
+              !cutMatch &&
+              !isSh &&
+              /[\}\]]\s*\n[^\n]*(?:Warning|DeprecationWarning|SyntaxWarning|UserWarning):/.test(trimmed);
             const cutHint = cutMatch
               ? `\n[Tip: input was truncated in the middle (${cutMatch[0]}). Omit maxChars on sh()/shAsync() (default is 4MB in JS) or use res.json().]`
               : isSh && (text as any).code === 0 && (text as any).stderr
                 ? `\n[Tip: command exited 0 with stderr output; use res.json() to parse stdout only.]`
-                : "";
+                : hasTrailingWarn
+                  ? `\n[Tip: output looks like JSON followed by a stderr warning; use res.json() or JSON.parse(res) instead of JSON.parse(String(res)).]`
+                  : "";
             throw new SyntaxError(
               `${err.message}\n[JSON.parse input (${exitTag}${trimmed.length} chars): ${clipDiagnosticPreview(s)}]${cutHint}`
             );
@@ -1576,6 +1593,7 @@ function buildShResult(
   const result: any = { code, output: out };
   Object.defineProperties(result, {
     [SH_RESULT_BRAND]: { value: true, enumerable: false },
+    [SH_STDOUT_RAW]: { value: stdoutRaw, enumerable: false },
     exitCode: { value: code, enumerable: false },
     status: { value: code, enumerable: false },
     ok: { value: code === 0, enumerable: false },

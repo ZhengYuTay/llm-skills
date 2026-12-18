@@ -1,6 +1,6 @@
 import * as path from "path";
 
-const VERSION = "1.1.1";
+const VERSION = "1.1.2";
 const WORKER_PATH = path.join(import.meta.dir, "worker.ts");
 const MAX_POOL_WORKERS = 12;
 const MAX_STATE_CWDS = 24;
@@ -91,7 +91,7 @@ const TOOL_DEF = {
   description:
     "Run a JS/TS script in Bun inside the workspace to batch file reads, symbol slicing, grep/glob, atomic edits, log parsing, and sync/parallel/background shell commands in one turn. " +
     "Always pass `cwd` (from `[Workspace Map]`). " +
-    "Globals: read(path,start|{start?,end?,noTests?},end?), readMany(paths,{noTests?,maxLines?})->string, skeleton(pathOrPaths,{noTests?})->string (signature/type view), outline(path)->string, readSymbol(path,nameOrNames)->string, write(path,content), edit(path,targetOrRegex,rep,{all?,near?}), editSymbol(path,name,rep), splice(path,start,end,rep,expect?), applyEdits(ops) (atomic multi-error batch), tx(fn,{collectErrors?}), glob(pattern), grep(pattern,path?,{context?,filesOnly?,maxMatches?}), sh/shAsync(cmd,{stdin?,maxChars?,timeoutMs?,env?}) with .json()/.lines()/.summary(), mapAsync(items,fn,conc?), bg/bgRead/bgKill, state (state._last, state._ret), inputs (`// @input: name <<'EOF'`), fetch (30s timeout), fs, path, Bun, require, cwd.",
+    "Globals: read(path,start|{start?,end?,noTests?},end?), readMany(paths,{noTests?,maxLines?})->string, skeleton(pathOrPaths,{noTests?})->string (signature/type view), outline(path)->string, readSymbol(path,nameOrNames)->string, write(path,content), edit(path,targetOrRegex,rep,{all?,near?}), editSymbol(path,name,rep), splice(path,start,end,rep,expect?), applyEdits(ops) (atomic multi-error batch), tx(fn,{collectErrors?}), glob(pattern), grep(pattern,path?,{context?,filesOnly?,maxMatches?}), sh/shAsync(cmd,{stdin?,timeoutMs?,env?}) with .json() (stdout-only)/.lines()/.summary(), mapAsync(items,fn,conc?), bg/bgRead/bgKill, state (state._last, state._ret), inputs (`// @input: name <<'EOF'`), fetch (30s timeout), fs, path, Bun, require, cwd.",
   inputSchema: {
     type: "object",
     properties: {
