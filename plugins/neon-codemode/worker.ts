@@ -176,19 +176,24 @@ getRunner()
 
       const dirtyKeys = new Set<string>();
       const deletedKeys = new Set<string>();
+      const touchedKeys = new Set<string>();
 
       const trackedState = new Proxy(rawState, {
         get(target, prop, receiver) {
           const val = Reflect.get(target, prop, receiver);
-          if (typeof prop === "string" && val !== null && typeof val === "object") {
-            // Objects/arrays may be mutated in place (e.g. state.arr.push(...))
-            dirtyKeys.add(prop);
+          if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(target, prop)) {
+            touchedKeys.add(prop);
+            if (val !== null && typeof val === "object") {
+              // Objects/arrays may be mutated in place (e.g. state.arr.push(...))
+              dirtyKeys.add(prop);
+            }
           }
           return val;
         },
         set(target, prop, value, receiver) {
           if (typeof prop === "string") {
             dirtyKeys.add(prop);
+            touchedKeys.add(prop);
             deletedKeys.delete(prop);
           }
           return Reflect.set(target, prop, value, receiver);
@@ -196,6 +201,7 @@ getRunner()
         deleteProperty(target, prop) {
           if (typeof prop === "string") {
             dirtyKeys.delete(prop);
+            touchedKeys.delete(prop);
             deletedKeys.add(prop);
           }
           return Reflect.deleteProperty(target, prop);
@@ -211,6 +217,7 @@ getRunner()
         stateByCwd,
         bgJobs,
         nextBgId: () => `bg_${++bgSeq}`,
+        skipStatePrune: true,
       };
 
       try {
@@ -235,6 +242,7 @@ getRunner()
 
         const stateSet: Record<string, unknown> = {};
         const stateDel: string[] = [];
+        const stateTouch: string[] = [];
 
         if (effectiveKey) {
           if (usedTracked) {
@@ -254,6 +262,11 @@ getRunner()
                 stateDel.push(k);
               }
             }
+            for (const k of touchedKeys) {
+              if (!dirtyKeys.has(k) && Object.prototype.hasOwnProperty.call(rawState, k)) {
+                stateTouch.push(k);
+              }
+            }
           } else {
             for (const k of Object.keys(finalStateObj)) {
               const sv = sanitizeForIpc(finalStateObj[k]);
@@ -270,6 +283,7 @@ getRunner()
           stateKey: effectiveKey,
           stateSet,
           stateDel,
+          stateTouch,
         });
       } catch (err: any) {
         sendMsg({

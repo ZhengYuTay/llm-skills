@@ -21,6 +21,7 @@ export interface HostContext {
   stateByCwd: Map<string, Record<string, unknown>>;
   bgJobs: Map<string, BgJob>;
   nextBgId: () => string;
+  skipStatePrune?: boolean;
 }
 
 const MAX_TOTAL_CHARS = 9800;
@@ -31,8 +32,8 @@ const SCRIPT_DEADLINE_MS = 150_000; // Strictly below AGY's 180s MCP timeout
 const SH_RESULT_BRAND = Symbol("shResult");
 const SH_STDOUT_RAW = Symbol("shStdoutRaw");
 
-const MAX_STATE_CWDS = 12;
-const MAX_STATE_KEYS = 32;
+const MAX_STATE_CWDS = 24;
+const MAX_STATE_KEYS = 128;
 const MAX_LAST_SPILL_CHARS = 2 * 1024 * 1024;
 const MAX_BG_JOBS = 16;
 
@@ -118,7 +119,9 @@ function getCwdState(stateByCwd: Map<string, Record<string, unknown>>, cwd: stri
 function pruneCwdState(s: Record<string, unknown>) {
   const keys = Object.keys(s);
   if (keys.length <= MAX_STATE_KEYS) return;
-  const toDrop = keys.filter((k) => k !== "_last").slice(0, keys.length - MAX_STATE_KEYS);
+  const toDrop = keys
+    .filter((k) => k !== "_last" && k !== "_ret")
+    .slice(0, keys.length - MAX_STATE_KEYS);
   for (const k of toDrop) delete s[k];
 }
 
@@ -3243,14 +3246,14 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     ]);
     flushStreamBufs();
     if (ret !== undefined) cwdState._ret = ret;
-    pruneCwdState(cwdState);
+    if (!host.skipStatePrune) pruneCwdState(cwdState);
     const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
     const text = formatFinalOutput(logs, ret, footer, MAX_TOTAL_CHARS, cwdState);
     return { isError: false, text };
   } catch (err: any) {
     if (err instanceof ScriptExitSignal) {
       flushStreamBufs();
-      pruneCwdState(cwdState);
+      if (!host.skipStatePrune) pruneCwdState(cwdState);
       if (err.code === 0) {
         const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
         const text = formatFinalOutput(logs, undefined, footer, MAX_TOTAL_CHARS, cwdState);

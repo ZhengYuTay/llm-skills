@@ -1,15 +1,15 @@
 import * as path from "path";
 
-const VERSION = "1.1.2";
+const VERSION = "1.1.3";
 const WORKER_PATH = path.join(import.meta.dir, "worker.ts");
 const MAX_POOL_WORKERS = 12;
 const MAX_STATE_CWDS = 24;
-const MAX_STATE_KEYS = 64;
+const MAX_STATE_KEYS = 128;
 const IDLE_REAP_MS = 180_000;
 const HARD_WATCHDOG_MS = 160_000;
 const BG_USAGE_RE = /\b(?:bg|bgRead|bgKill)\s*\(/;
 
-const stateByCwd = new Map<string, Record<string, unknown>>();
+const stateByCwd = new Map<string, Map<string, unknown>>();
 
 function resolveStateKey(workdir?: string): string | undefined {
   if (workdir && workdir.trim()) return path.resolve(workdir);
@@ -22,7 +22,7 @@ function resolveStateKey(workdir?: string): string | undefined {
   return cur;
 }
 
-function getOrCreateCwdState(cwdKey: string): Record<string, unknown> {
+function getOrCreateCwdState(cwdKey: string): Map<string, unknown> {
   let s = stateByCwd.get(cwdKey);
   if (s) {
     stateByCwd.delete(cwdKey);
@@ -33,7 +33,7 @@ function getOrCreateCwdState(cwdKey: string): Record<string, unknown> {
     const oldest = stateByCwd.keys().next().value;
     if (oldest !== undefined) stateByCwd.delete(oldest);
   }
-  s = Object.create(null);
+  s = new Map<string, unknown>();
   stateByCwd.set(cwdKey, s);
   return s;
 }
@@ -41,25 +41,43 @@ function getOrCreateCwdState(cwdKey: string): Record<string, unknown> {
 function applyStateDiff(
   cwdKey: string | undefined,
   stateSet?: Record<string, unknown>,
-  stateDel?: string[]
+  stateDel?: string[],
+  stateTouch?: string[]
 ) {
   if (!cwdKey) return;
   const hasSet = stateSet && Object.keys(stateSet).length > 0;
   const hasDel = stateDel && stateDel.length > 0;
-  if (!hasSet && !hasDel) return;
-  const s = getOrCreateCwdState(cwdKey);
+  const hasTouch = stateTouch && stateTouch.length > 0;
+  if (!hasSet && !hasDel && !hasTouch) return;
+  const s = hasSet || hasDel ? getOrCreateCwdState(cwdKey) : stateByCwd.get(cwdKey);
+  if (!s) return;
+  if (stateTouch) {
+    for (const k of stateTouch) {
+      if (s.has(k)) {
+        const v = s.get(k);
+        s.delete(k);
+        s.set(k, v);
+      }
+    }
+  }
   if (stateDel) {
-    for (const k of stateDel) delete s[k];
+    for (const k of stateDel) s.delete(k);
   }
   if (stateSet) {
     for (const [k, v] of Object.entries(stateSet)) {
-      s[k] = v;
+      // Refresh LRU position on write as well as initial insert
+      s.delete(k);
+      s.set(k, v);
     }
   }
-  const keys = Object.keys(s);
-  if (keys.length > MAX_STATE_KEYS) {
-    const toDrop = keys.filter((k) => k !== "_last").slice(0, keys.length - MAX_STATE_KEYS);
-    for (const k of toDrop) delete s[k];
+  if (s.size > MAX_STATE_KEYS) {
+    let toDrop = s.size - MAX_STATE_KEYS;
+    for (const k of s.keys()) {
+      if (toDrop <= 0) break;
+      if (k === "_last" || k === "_ret") continue;
+      s.delete(k);
+      toDrop--;
+    }
   }
 }
 
@@ -70,8 +88,8 @@ function getStateSnapshot(cwdKey: string | undefined): Record<string, unknown> |
   // Refresh LRU order
   stateByCwd.delete(cwdKey);
   stateByCwd.set(cwdKey, s);
-  const copy: Record<string, unknown> = {};
-  for (const k of Object.keys(s)) copy[k] = s[k];
+  const copy: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of s.entries()) copy[k] = v;
   return copy;
 }
 
@@ -213,7 +231,7 @@ function spawnWorker(isBg: boolean): WorkerSlot {
         slot.currentReq = null;
         slot.busy = false;
         slot.lastUsedMs = Date.now();
-        applyStateDiff(msg.stateKey, msg.stateSet, msg.stateDel);
+        applyStateDiff(msg.stateKey, msg.stateSet, msg.stateDel, msg.stateTouch);
         cur.resolve({ isError: Boolean(msg.isError), text: String(msg.text ?? "") });
         if (!slot.isBg) pumpPendingQueue();
       }
