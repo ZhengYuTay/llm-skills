@@ -198,20 +198,33 @@ function headTail(
   cwdState?: Record<string, unknown>
 ): string {
   if (text.length <= maxChars) return text;
+  if (maxChars <= 0 && !saveFull) return "";
   let savedNote = "";
   if (saveFull) {
     const fullPath = spillOutput(text, cwdState);
     savedNote = `; full saved to ${fullPath} & state._last`;
   }
   const markerPreview = `\n[... ${text.length} chars cut${savedNote} ...]\n`;
-  const usable = Math.max(200, maxChars - markerPreview.length);
+  if (!saveFull && maxChars < markerPreview.length + 24) {
+    if (maxChars <= 10) return text.slice(0, Math.max(0, maxChars));
+    const ell = " ... ";
+    const u = Math.min(text.length - 1, maxChars - ell.length);
+    const h = Math.max(1, Math.floor(u * headRatio));
+    const t = Math.max(0, u - h);
+    return text.slice(0, h) + ell + (t > 0 ? text.slice(text.length - t) : "");
+  }
+  const rawUsable = maxChars - markerPreview.length;
+  const usable = saveFull
+    ? Math.min(text.length - 1, Math.max(20, rawUsable))
+    : Math.min(text.length - 1, Math.max(0, rawUsable));
   const headN = Math.floor(usable * headRatio);
   const tailN = Math.max(0, usable - headN);
-  const cut = Math.max(0, text.length - headN - tailN);
+  const cut = text.length - headN - tailN;
+  if (cut <= 0) return text;
   return (
     text.slice(0, headN) +
     `\n[... ${cut} chars cut${savedNote} ...]\n` +
-    text.slice(text.length - tailN)
+    (tailN > 0 ? text.slice(text.length - tailN) : "")
   );
 }
 
@@ -1350,24 +1363,57 @@ function shrinkSection(text: string, cap: number, headRatio: number): string {
   return headTail(text, cap, headRatio, false);
 }
 
-function fairShareShrinkOnly(sections: OutputSection[], budget: number, sep: string): string {
+const SECTION_HEADER_RE = /^(?:=== [^\n]+ ===|--- [^\n]+ ---|## [^\n]+)(?:\n|$)/;
+
+function groupSectionsByHeader(sections: OutputSection[]): OutputSection[] {
+  const groups: { parts: string[]; headRatio: number }[] = [];
+  for (const s of sections) {
+    if (SECTION_HEADER_RE.test(s.text) || groups.length === 0) {
+      groups.push({ parts: [s.text], headRatio: s.headRatio });
+    } else {
+      groups[groups.length - 1].parts.push(s.text);
+    }
+  }
+  return groups.map((g) => ({ text: g.parts.join("\n"), headRatio: g.headRatio }));
+}
+
+function fairShareShrinkOnly(
+  sections: OutputSection[],
+  budget: number,
+  sep: string,
+  allowCoalesce = true
+): string {
   const sepTotal = Math.max(0, sections.length - 1) * sep.length;
-  let remaining = Math.max(400, budget - sepTotal);
+  let remaining = Math.max(0, budget - sepTotal);
   const indexed = sections.map((s, idx) => ({ idx, ...s }));
   const sorted = [...indexed].sort((a, b) => a.text.length - b.text.length);
   const caps = new Array<number>(sections.length);
+  let minShrunkCap = Infinity;
 
   for (let i = 0; i < sorted.length; i++) {
     const leftCount = sorted.length - i;
-    const fairShare = Math.max(80, Math.floor(remaining / leftCount));
+    const fairShare = Math.floor(remaining / leftCount);
     const s = sorted[i];
     if (s.text.length <= fairShare) {
       caps[s.idx] = s.text.length;
       remaining -= s.text.length;
     } else {
-      caps[s.idx] = fairShare;
-      remaining -= fairShare;
+      const cap = Math.max(80, fairShare);
+      caps[s.idx] = cap;
+      minShrunkCap = Math.min(minShrunkCap, cap);
+      remaining = Math.max(0, remaining - cap);
     }
+  }
+
+  if (minShrunkCap < 240) {
+    if (allowCoalesce) {
+      const grouped = groupSectionsByHeader(sections);
+      if (grouped.length >= 2 && grouped.length < sections.length) {
+        return fairShareShrinkOnly(grouped, budget, sep, false);
+      }
+    }
+    const joinSep = sections.length > 24 && sep === "\n\n" ? "\n" : sep;
+    return headTail(sections.map((s) => s.text).join(joinSep), budget, 0.4, false);
   }
 
   return sections
