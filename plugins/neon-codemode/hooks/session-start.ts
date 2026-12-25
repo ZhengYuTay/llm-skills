@@ -133,7 +133,7 @@ if (isClaude) {
       protocol = readFileSync(rulesPath, "utf8")
         .replace(
           /Prefer `codemode` `execute` over one-by-one[^\n]+/,
-          "Prefer `mcp__plugin_neon-codemode_codemode__execute` (codemode `execute`) over one-by-one `Read`/`Edit`/`Write`/`Grep`/`Glob` calls for multi-file recon, batched edits, or multi-step checks. Always pass `cwd` (from `[Workspace Map]`)."
+          "Prefer `mcp__plugin_neon-codemode_codemode__execute` (codemode `execute`) over repeated `Bash` recon/scripting chains or one-by-one `Read`/`Edit`/`Write`/`Grep`/`Glob` calls whenever inspecting multiple files/commands, slicing large codebases, or making batched edits. If it is a deferred tool, load it once via `ToolSearch({ query: \"select:mcp__plugin_neon-codemode_codemode__execute\" })` before calling it. Always pass `cwd` (from `[Workspace Map]`)."
         )
         .replace(/native `run_command`/g, "native `Bash` (with `run_in_background`)");
     }
