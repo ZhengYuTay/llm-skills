@@ -1,0 +1,35 @@
+{
+  "name": "neon-codemode",
+  "version": "1.1.5",
+  "description": "Code Mode MCP server, SessionStart workspace map hook, and 2-call execution protocol for Antigravity (AGY), Claude Code, and T3 Code.",
+  "author": {
+    "name": "ZhengYuTay",
+    "url": "https://github.com/ZhengYuTay"
+  },
+  "homepage": "https://github.com/ZhengYuTay/llm-skills",
+  "repository": "https://github.com/ZhengYuTay/llm-skills",
+  "license": "MIT",
+  "mcpServers": {
+    "codemode": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/bin/bun-exec.sh",
+        "run",
+        "${CLAUDE_PLUGIN_ROOT}/server.ts"
+      ]
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/bin/bun-exec.sh\" run \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.ts\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

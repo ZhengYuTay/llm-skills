@@ -123,14 +123,40 @@ if (!isGit) {
 const header = `[Workspace Map] cwd=${cwd}${gitLine ? ` | ${gitLine}` : ""}`;
 const summary = [header, ...projectHints, mapLine].filter(Boolean).join("\n");
 
-process.stdout.write(
-  JSON.stringify({
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: summary,
-        },
+const isClaude = Boolean(process.env.CLAUDE_PLUGIN_ROOT || input.hook_event_name === "SessionStart");
+
+if (isClaude) {
+  let protocol = "";
+  try {
+    const rulesPath = join(import.meta.dir, "..", "rules", "AGENTS.md");
+    if (existsSync(rulesPath)) {
+      protocol = readFileSync(rulesPath, "utf8")
+        .replace(
+          /Prefer `codemode` `execute` over one-by-one[^\n]+/,
+          "Prefer `mcp__plugin_neon-codemode_codemode__execute` (codemode `execute`) over one-by-one `Read`/`Edit`/`Write`/`Grep`/`Glob` calls for multi-file recon, batched edits, or multi-step checks. Always pass `cwd` (from `[Workspace Map]`)."
+        )
+        .replace(/native `run_command`/g, "native `Bash` (with `run_in_background`)");
+    }
+  } catch {}
+  const additionalContext = protocol ? `${summary}\n\n${protocol.trim()}` : summary;
+  process.stdout.write(
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "SessionStart",
+        additionalContext,
       },
-    ],
-  })
-);
+    })
+  );
+} else {
+  process.stdout.write(
+    JSON.stringify({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: summary,
+          },
+        },
+      ],
+    })
+  );
+}

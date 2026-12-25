@@ -1,0 +1,15 @@
+{
+  "name": "llm-skills",
+  "owner": {
+    "name": "ZhengYuTay",
+    "url": "https://github.com/ZhengYuTay"
+  },
+  "description": "Skills and plugins for optimized LLM-assisted software engineering.",
+  "plugins": [
+    {
+      "name": "neon-codemode",
+      "source": "./plugins/neon-codemode",
+      "description": "Code Mode MCP server, SessionStart workspace map hook, and 2-call execution protocol for Antigravity (AGY), Claude Code, and T3 Code."
+    }
+  ]
+}

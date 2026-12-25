@@ -1,6 +1,6 @@
 # neon-codemode
 
-A lightweight, zero-dependency Antigravity (AGY) plugin that brings OpenCode `full_codemode`-style batching to AGY and T3 Code using only official customization surfaces (a local stdio MCP server, a `SessionStart` hook, and a lean `AGENTS.md` rule).
+A lightweight, zero-dependency plugin for Antigravity (AGY), Claude Code, and T3 Code that brings OpenCode `full_codemode`-style batching using only official customization surfaces (a local stdio MCP server, a dual-host `SessionStart` hook, and a lean execution protocol).
 
 ## What's Included
 
@@ -50,6 +50,17 @@ agy plugin list
 ```
 
 Toggle anytime with `agy plugin disable neon-codemode` / `agy plugin enable neon-codemode`.
+
+### Claude Code (`claude`) / T3 Code (Claude threads)
+
+Add this repository as a Claude Code plugin marketplace and install `neon-codemode`:
+
+```bash
+claude plugin marketplace add ZhengYuTay/llm-skills
+claude plugin install neon-codemode@llm-skills
+```
+
+Toggle anytime with `claude plugin disable neon-codemode@llm-skills` / `claude plugin enable neon-codemode@llm-skills`, or update with `claude plugin update neon-codemode@llm-skills`.
 
 ## Benchmark Summary (`gemini-4-neon-high`)
 
