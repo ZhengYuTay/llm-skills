@@ -247,11 +247,46 @@ const JS_REGEX_KEYWORDS = new Set([
   "delete", "yield", "await", "else", "do", "new",
 ]);
 
+const KNOWN_CODE_EXTS = new Set([
+  ".py", ".pyi", ".rs", ".go",
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+  ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx",
+  ".sh", ".bash", ".zsh", ".ksh",
+]);
+
+function isShellExt(ext: string): boolean {
+  return ext === ".sh" || ext === ".bash" || ext === ".zsh" || ext === ".ksh";
+}
+
+function isCExt(ext: string): boolean {
+  return ext === ".c" || ext === ".h" || ext === ".cc" || ext === ".cpp" || ext === ".cxx" || ext === ".hpp" || ext === ".hh" || ext === ".hxx";
+}
+
+function inferSourceExt(relPath: string, content: string): string {
+  const ext = path.extname(relPath).toLowerCase();
+  if (ext && KNOWN_CODE_EXTS.has(ext)) {
+    return ext === ".pyi" ? ".py" : ext;
+  }
+  const nl = content.indexOf("\n");
+  const firstLine = (nl === -1 ? content : content.slice(0, nl)).trim();
+  if (firstLine.startsWith("#!")) {
+    const sb = firstLine.slice(2).trim();
+    if (/\bpython(?:\d+(?:\.\d+)*)?\b/i.test(sb) || (/\buv\b/.test(sb) && /\brun\b/.test(sb))) return ".py";
+    if (/\b(?:bun|deno|tsx|ts-node)\b/i.test(sb)) return ".ts";
+    if (/\bnode(?:js)?\b/i.test(sb)) return ".js";
+    if (/\b(?:ba|z|da|k|a)?sh\b/i.test(sb)) return ".sh";
+  }
+  return ext;
+}
+
 function stripLinesForBraces(lines: string[], ext: string): string[] {
   const isRust = ext === ".rs";
   const isGo = ext === ".go";
-  const isC = ext === ".c" || ext === ".h" || ext === ".cc" || ext === ".cpp" || ext === ".hpp";
-  const isJsTs = ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs";
+  const isC = isCExt(ext);
+  const isShell = isShellExt(ext);
+  const isJsTs =
+    ext === ".ts" || ext === ".tsx" || ext === ".mts" || ext === ".cts" ||
+    ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs";
 
   const result: string[] = new Array(lines.length);
   let blockCommentDepth = 0;
@@ -260,9 +295,17 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
   let inRustStr = false;
   let inTemplate = false;
   const templateBraceStack: number[] = [];
+  const shellHeredocs: Array<{ delim: string; stripTabs: boolean }> = [];
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx];
+    if (isShell && shellHeredocs.length > 0) {
+      const cur = shellHeredocs[0];
+      const checkLine = cur.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (checkLine === cur.delim) shellHeredocs.shift();
+      result[lineIdx] = "";
+      continue;
+    }
     let out = "";
     let quote: string | null = null;
     let prevNonWs = "";
@@ -342,7 +385,7 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
       }
 
       if (quote) {
-        if (ch === "\\" && i + 1 < line.length) {
+        if (ch === "\\" && !(isShell && quote === "'") && i + 1 < line.length) {
           i++;
           continue;
         }
@@ -354,14 +397,34 @@ function stripLinesForBraces(lines: string[], ext: string): string[] {
         continue;
       }
 
-      // Line comment
-      if (ch === "/" && next === "/") break;
+      if (isShell) {
+        // Escaped character outside quotes (e.g. \{, \}, \#, \")
+        if (ch === "\\" && i + 1 < line.length) {
+          i++;
+          continue;
+        }
+        // Shell # comment (avoid breaking on ${#var} or $#)
+        if (ch === "#" && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) break;
+        // Shell heredoc start: <<EOF, <<'EOF', <<"EOF", <<-EOF (ignore <<< here-strings)
+        if (ch === "<" && next === "<" && line[i + 2] !== "<") {
+          const rest = line.slice(i + 2);
+          const hm = rest.match(/^(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|\\?([A-Za-z_][A-Za-z0-9_]*))(?=$|[\s;|&<>#])/);
+          if (hm) {
+            shellHeredocs.push({ delim: hm[2] || hm[3] || hm[4], stripTabs: hm[1] === "-" });
+            i += 1 + hm[0].length;
+            continue;
+          }
+        }
+      } else {
+        // Line comment
+        if (ch === "/" && next === "/") break;
 
-      // Block comment start
-      if (ch === "/" && next === "*") {
-        blockCommentDepth = 1;
-        i++;
-        continue;
+        // Block comment start
+        if (ch === "/" && next === "*") {
+          blockCommentDepth = 1;
+          i++;
+          continue;
+        }
       }
 
       // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
@@ -805,8 +868,9 @@ function parseRustImplOwner(cleanLines: string[], startIdx: number): string | nu
 function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   const items: OutlineItem[] = [];
   const isRust = ext === ".rs";
-  const isC = ext === ".c" || ext === ".h" || ext === ".cc" || ext === ".cpp" || ext === ".hpp";
+  const isC = isCExt(ext);
   const isGo = ext === ".go";
+  const isShell = isShellExt(ext);
 
   const cleanLines = stripLinesForBraces(lines, ext);
   let depth = 0;
@@ -879,6 +943,16 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
             matchedKind = typeM[1] === "class" ? "container" : "type";
           } else if (fnM && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
             matchedName = fnM[1];
+            matchedKind = "fn";
+          }
+        }
+      } else if (isShell) {
+        if (depth === 0) {
+          const shFn =
+            trimmed.match(/^function\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(\s*\))?\s*(?:\{|$)/) ||
+            trimmed.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*(?:\{|$)/);
+          if (shFn) {
+            matchedName = shFn[1];
             matchedKind = "fn";
           }
         }
@@ -958,7 +1032,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
 }
 
 function parseOutline(relPath: string, content: string): OutlineItem[] {
-  const ext = path.extname(relPath).toLowerCase();
+  const ext = inferSourceExt(relPath, content);
   const lines = content.split("\n");
   const items = ext === ".py" ? parsePythonOutline(lines) : parseBraceOutline(lines, ext);
   let currentOwner: OutlineItem | null = null;
@@ -979,8 +1053,8 @@ function resolveSymbolItems(
   allowSubstring: boolean
 ): { items: OutlineItem[]; matches: OutlineItem[]; defaultSep: string; isQualified: boolean } {
   const items = parseOutline(relPath, content);
-  const ext = path.extname(relPath).toLowerCase();
-  const defaultSep = ext === ".rs" || ext === ".cpp" || ext === ".cc" || ext === ".hpp" || ext === ".h" ? "::" : ".";
+  const ext = inferSourceExt(relPath, content);
+  const defaultSep = ext === ".rs" || isCExt(ext) ? "::" : ".";
   const trimmedName = name.trim();
   const qualParts = trimmedName.includes("::") || trimmedName.includes(".") ? trimmedName.split(/::|\./) : null;
   const isQualified =
@@ -1051,8 +1125,9 @@ function buildSkeleton(
   content: string,
   opts?: { noTests?: boolean; maxStructLines?: number }
 ): string {
-  const ext = path.extname(relPath).toLowerCase();
+  const ext = inferSourceExt(relPath, content);
   const isPy = ext === ".py";
+  const isHashComment = isPy || isShellExt(ext);
   const noTests = opts?.noTests !== false;
   const maxTypeLines = Math.max(8, opts?.maxStructLines ?? 40);
   const lines = content.split("\n");
@@ -1099,7 +1174,7 @@ function buildSkeleton(
     if (noTests && it.isTest) {
       collapseMap.set(it.start, {
         skipTo: it.end,
-        line: `${it.start}: ${isPy ? "#" : "//"} [test ${it.name} L${it.start}-L${it.end} (${it.end - it.start + 1}L) omitted]`,
+        line: `${it.start}: ${isHashComment ? "#" : "//"} [test ${it.name} L${it.start}-L${it.end} (${it.end - it.start + 1}L) omitted]`,
       });
       continue;
     }
@@ -1116,9 +1191,10 @@ function buildSkeleton(
       } else {
         const bracePos = rawOpen.lastIndexOf("{");
         const prefix = bracePos >= 0 ? rawOpen.slice(0, bracePos).trimEnd() : rawOpen.trimEnd();
+        const bodyMarker = isHashComment ? `# L${it.start}-L${it.end} (${span}L)` : `/* L${it.start}-L${it.end} (${span}L) */`;
         collapseMap.set(ol, {
           skipTo: it.end,
-          line: `${ol}: ${prefix} { /* L${it.start}-L${it.end} (${span}L) */ }`,
+          line: `${ol}: ${prefix} { ${bodyMarker} }`,
         });
       }
     } else if (it.kind === "type" && span > maxTypeLines) {
@@ -1126,7 +1202,7 @@ function buildSkeleton(
       if (cutAt < it.end - 1) {
         collapseMap.set(cutAt, {
           skipTo: it.end - 1,
-          line: `${cutAt}: ${isPy ? "#" : "//"} [... ${it.end - cutAt} more lines in ${it.name} (L${it.start}-L${it.end}) ...]`,
+          line: `${cutAt}: ${isHashComment ? "#" : "//"} [... ${it.end - cutAt} more lines in ${it.name} (L${it.start}-L${it.end}) ...]`,
         });
       }
     }
@@ -1146,7 +1222,7 @@ function buildSkeleton(
 }
 
 function stripTestsFromSource(relPath: string, content: string): string {
-  const ext = path.extname(relPath).toLowerCase();
+  const ext = inferSourceExt(relPath, content);
   const lines = content.split("\n");
   if (ext === ".rs") {
     const cleanLines = stripLinesForBraces(lines, ext);
