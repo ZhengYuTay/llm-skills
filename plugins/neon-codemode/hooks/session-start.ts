@@ -1,17 +1,45 @@
 import { readFileSync, existsSync, readdirSync } from "fs";
 import { join } from "path";
-import { spawnSync } from "child_process";
 
-const raw = readFileSync(0, "utf8");
-const input = raw.trim() ? JSON.parse(raw) : {};
+let raw = "";
+try {
+  raw = readFileSync(0, "utf8");
+} catch {}
+
+let input: any = {};
+try {
+  const parsed = raw.trim() ? JSON.parse(raw) : {};
+  if (parsed && typeof parsed === "object") input = parsed;
+} catch {}
+
 const cwd = input.cwd || (input.workspacePaths && input.workspacePaths[0]) || process.cwd();
 
-function sh(cmd: string, args: string[]): string {
-  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: 2500 });
-  return r.status === 0 ? (r.stdout || "").trim() : "";
+async function shAsync(cmd: string, args: string[], timeoutMs = 2500): Promise<string> {
+  try {
+    const proc = Bun.spawn([cmd, ...args], { cwd, stdout: "pipe", stderr: "ignore" });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, timeoutMs);
+    try {
+      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+      return code === 0 ? out.trim() : "";
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return "";
+  }
 }
 
-let files = sh("git", ["ls-files"]).split("\n").filter(Boolean);
+// Run both git metadata queries in parallel (2 spawns total instead of 4 sequential)
+const [lsOut, statusOut] = await Promise.all([
+  shAsync("git", ["ls-files"]),
+  shAsync("git", ["status", "--porcelain=v2", "--branch"]),
+]);
+
+let files = lsOut ? lsOut.split("\n").filter(Boolean) : [];
 const isGit = files.length > 0;
 if (!isGit) {
   try {
@@ -19,13 +47,23 @@ if (!isGit) {
   } catch {}
 }
 
-// 1-line git context (branch, short HEAD, dirty count)
+// 1-line git context (branch, short HEAD, dirty count) from porcelain=v2 --branch
 let gitLine = "";
-if (isGit) {
-  const branch = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const sha = sh("git", ["rev-parse", "--short", "HEAD"]);
-  const statusOut = sh("git", ["status", "--porcelain"]);
-  const dirty = statusOut ? statusOut.split("\n").filter(Boolean).length : 0;
+if (isGit && statusOut) {
+  let branch = "";
+  let sha = "";
+  let dirty = 0;
+  for (const line of statusOut.split("\n")) {
+    if (!line) continue;
+    if (line.startsWith("# branch.head ")) {
+      branch = line.slice("# branch.head ".length).trim();
+    } else if (line.startsWith("# branch.oid ")) {
+      const oid = line.slice("# branch.oid ".length).trim();
+      if (oid && oid !== "(initial)") sha = oid.slice(0, 7);
+    } else if (!line.startsWith("#")) {
+      dirty++;
+    }
+  }
   if (branch || sha) {
     gitLine = `git=${branch}@${sha}${dirty > 0 ? ` (${dirty} dirty)` : " (clean)"}`;
   }
@@ -55,12 +93,12 @@ if (existsSync(cargoPath)) {
   try {
     const cargo = readFileSync(cargoPath, "utf8");
     const membersM = cargo.match(/members\s*=\s*\[([\s\S]*?)\]/);
+    const pkgM = cargo.match(/\[package\][\s\S]*?name\s*=\s*"([^"]+)"/);
     if (membersM) {
-      const members = [...membersM[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).slice(0, 15);
-      if (members.length) projectHints.push(`Rust workspace: ${members.join(", ")}`);
-    } else {
-      const nameM = cargo.match(/^\s*name\s*=\s*"([^"]+)"/m);
-      if (nameM) projectHints.push(`Rust crate: ${nameM[1]}`);
+      const crates = [...membersM[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+      projectHints.push(`Rust workspace crates: ${crates.slice(0, 12).join(", ")}`);
+    } else if (pkgM) {
+      projectHints.push(`Rust crate: ${pkgM[1]}`);
     }
   } catch {}
 }
@@ -68,28 +106,31 @@ if (existsSync(cargoPath)) {
 const goModPath = join(cwd, "go.mod");
 if (existsSync(goModPath)) {
   try {
-    const modM = readFileSync(goModPath, "utf8").match(/^module\s+(\S+)/m);
-    if (modM) projectHints.push(`Go module: ${modM[1]}`);
+    const goMod = readFileSync(goModPath, "utf8");
+    const m = goMod.match(/^module\s+(\S+)/m);
+    if (m) projectHints.push(`Go module: ${m[1]}`);
   } catch {}
 }
 
-const pyprojPath = join(cwd, "pyproject.toml");
-if (existsSync(pyprojPath)) {
+const pyPath = join(cwd, "pyproject.toml");
+if (existsSync(pyPath)) {
   try {
-    const py = readFileSync(pyprojPath, "utf8");
-    const nameM = py.match(/^\s*name\s*=\s*"([^"]+)"/m);
-    if (nameM) projectHints.push(`Python project: ${nameM[1]}`);
+    const py = readFileSync(pyPath, "utf8");
+    const m = py.match(/^name\s*=\s*"([^"]+)"/m);
+    if (m) projectHints.push(`Python project: ${m[1]}`);
   } catch {}
 }
 
-const makefilePath = join(cwd, "Makefile");
-if (existsSync(makefilePath) && projectHints.length < 3) {
+const makePath = join(cwd, "Makefile");
+if (existsSync(makePath)) {
   try {
-    const targets = [...readFileSync(makefilePath, "utf8").matchAll(/^([A-Za-z0-9_.-]+):(?!=)/gm)]
+    const mk = readFileSync(makePath, "utf8");
+    const targets = [...mk.matchAll(/^([a-zA-Z0-9_-]+)\s*:(?!=)/gm)]
       .map((m) => m[1])
-      .filter((t) => !t.startsWith("."))
-      .slice(0, 12);
-    if (targets.length) projectHints.push(`Make targets: ${targets.join(", ")}`);
+      .filter((t) => !t.startsWith(".") && t !== "PHONY");
+    if (targets.length > 0) {
+      projectHints.push(`Make targets: ${[...new Set(targets)].slice(0, 15).join(", ")}`);
+    }
   } catch {}
 }
 
@@ -126,6 +167,8 @@ const summary = [header, ...projectHints, mapLine].filter(Boolean).join("\n");
 const isClaude = Boolean(process.env.CLAUDE_PLUGIN_ROOT || input.hook_event_name === "SessionStart");
 
 if (isClaude) {
+  const claudeBanner =
+    `[neon-codemode active] For multi-file recon, symbol slicing, batched edits, or multi-command shell chains, load \`mcp__plugin_neon-codemode_codemode__execute\` on Turn 1 via \`ToolSearch({ query: "select:mcp__plugin_neon-codemode_codemode__execute" })\` and always pass \`cwd: "${cwd}"\`.`;
   let protocol = "";
   try {
     const rulesPath = join(import.meta.dir, "..", "rules", "AGENTS.md");
@@ -133,12 +176,12 @@ if (isClaude) {
       protocol = readFileSync(rulesPath, "utf8")
         .replace(
           /Prefer `codemode` `execute` over one-by-one[^\n]+/,
-          "Prefer `mcp__plugin_neon-codemode_codemode__execute` (codemode `execute`) over repeated `Bash` recon/scripting chains or one-by-one `Read`/`Edit`/`Write`/`Grep`/`Glob` calls whenever inspecting multiple files/commands, slicing large codebases, or making batched edits. If it is a deferred tool, load it once via `ToolSearch({ query: \"select:mcp__plugin_neon-codemode_codemode__execute\" })` before calling it. Always pass `cwd` (from `[Workspace Map]`)."
+          "Prefer `mcp__plugin_neon-codemode_codemode__execute` (codemode `execute`) over repeated `Bash` recon/scripting chains or one-by-one `Read`/`Edit`/`Write`/`Grep`/`Glob` calls whenever inspecting multiple files/commands, slicing large codebases, or making batched edits. Load it once via `ToolSearch({ query: \"select:mcp__plugin_neon-codemode_codemode__execute\" })` and always pass `cwd` (from `[Workspace Map]`)."
         )
         .replace(/native `run_command`/g, "native `Bash` (with `run_in_background`)");
     }
   } catch {}
-  const additionalContext = protocol ? `${summary}\n\n${protocol.trim()}` : summary;
+  const additionalContext = [claudeBanner, summary, protocol.trim()].filter(Boolean).join("\n\n");
   process.stdout.write(
     JSON.stringify({
       hookSpecificOutput: {

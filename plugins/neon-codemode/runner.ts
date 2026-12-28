@@ -3,6 +3,7 @@ import * as path from "path";
 import { tmpdir } from "os";
 import { spawnSync } from "child_process";
 import { createRequire } from "module";
+import { randomBytes } from "crypto";
 
 export interface BgJob {
   id: string;
@@ -152,12 +153,26 @@ function evictOldBgJobs(bgJobs: Map<string, BgJob>) {
   }
 }
 
-function spillOutput(text: string, cwdState?: Record<string, unknown>): string {
-  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  const dir = path.join(tmpdir(), `neon-codemode-${uid}`);
+function ensureSecureSpillDir(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const dir = path.join(tmpdir(), `neon-codemode-${uid !== null ? uid : "user"}`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fullPath = path.join(dir, `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
-  fs.writeFileSync(fullPath, text, { encoding: "utf8", mode: 0o600 });
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || (uid !== null && st.uid !== uid)) {
+    throw new Error(`Refusing to use insecure spill directory: ${dir}`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {}
+  }
+  return dir;
+}
+
+function spillOutput(text: string, cwdState?: Record<string, unknown>): string {
+  const dir = ensureSecureSpillDir();
+  const fullPath = path.join(dir, `out-${Date.now()}-${randomBytes(6).toString("hex")}.log`);
+  fs.writeFileSync(fullPath, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
   if (cwdState) {
     cwdState._last = text.length <= MAX_LAST_SPILL_CHARS ? text : text.slice(0, MAX_LAST_SPILL_CHARS);
   }
@@ -166,7 +181,7 @@ function spillOutput(text: string, cwdState?: Record<string, unknown>): string {
 
 function parseInputBlocks(source: string): { code: string; inputs: Record<string, string> } {
   const inputs: Record<string, string> = {};
-  const lines = source.split("\n");
+  const lines = source.split(/\r?\n/);
   const outLines: string[] = [];
   let i = 0;
 
@@ -174,13 +189,19 @@ function parseInputBlocks(source: string): { code: string; inputs: Record<string
     const m = lines[i].match(/^\s*\/\/\s*@input:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*<<['"]?([A-Za-z0-9_-]+)['"]?\s*$/);
     if (m) {
       const [, name, delim] = m;
+      const startLine = i + 1;
       i++;
       const buf: string[] = [];
       while (i < lines.length && lines[i] !== delim) {
         buf.push(lines[i]);
         i++;
       }
-      if (i < lines.length && lines[i] === delim) i++;
+      if (i >= lines.length || lines[i] !== delim) {
+        throw new SyntaxError(
+          `Unclosed // @input: ${name} <<'${delim}' block started on line ${startLine}. Close it with unindented "${delim}" on its own line.`
+        );
+      }
+      i++;
       inputs[name] = buf.join("\n");
     } else {
       outLines.push(lines[i]);
@@ -188,6 +209,23 @@ function parseInputBlocks(source: string): { code: string; inputs: Record<string
     }
   }
   return { code: outLines.join("\n"), inputs };
+}
+
+function safeSliceHead(text: string, len: number): string {
+  if (len <= 0) return "";
+  if (len >= text.length) return text;
+  const cc = text.charCodeAt(len - 1);
+  if (cc >= 0xd800 && cc <= 0xdbff) return text.slice(0, len - 1);
+  return text.slice(0, len);
+}
+
+function safeSliceTail(text: string, len: number): string {
+  if (len <= 0) return "";
+  if (len >= text.length) return text;
+  const start = text.length - len;
+  const cc = text.charCodeAt(start);
+  if (cc >= 0xdc00 && cc <= 0xdfff) return text.slice(start + 1);
+  return text.slice(start);
 }
 
 function headTail(
@@ -219,13 +257,20 @@ function headTail(
     : Math.min(text.length - 1, Math.max(0, rawUsable));
   const headN = Math.floor(usable * headRatio);
   const tailN = Math.max(0, usable - headN);
-  const cut = text.length - headN - tailN;
+  const headStr = safeSliceHead(text, headN);
+  const tailStr = tailN > 0 ? safeSliceTail(text, tailN) : "";
+  const cut = text.length - headStr.length - tailStr.length;
   if (cut <= 0) return text;
-  return (
-    text.slice(0, headN) +
-    `\n[... ${cut} chars cut${savedNote} ...]\n` +
-    (tailN > 0 ? text.slice(text.length - tailN) : "")
-  );
+  let lineHint = "";
+  const hMatches = headStr.match(/^(\d+):\s/gm);
+  const tNl = tailStr.indexOf("\n");
+  const tm = (tNl !== -1 ? tailStr.slice(tNl + 1) : tailStr).match(/^(\d+):\s/m);
+  if (hMatches && hMatches.length > 0 && tm) {
+    const lo = parseInt(hMatches[hMatches.length - 1], 10);
+    const hi = parseInt(tm[1], 10);
+    if (hi > lo) lineHint = ` / ~L${lo}-L${hi}`;
+  }
+  return headStr + `\n[... ${cut} chars${lineHint} cut${savedNote} ...]\n` + tailStr;
 }
 
 interface OutlineItem {
@@ -566,41 +611,107 @@ function findBlockRange(cleanLines: string[], startIdx: number): { openIdx: numb
   let depth = 0;
   let parenDepth = 0;
   let angleDepth = 0;
+  let typeBraceDepth = 0;
+  let sawParen = false;
+  let inReturnType = false;
   let opened = false;
   let openIdx = -1;
   let afterArrow = false;
+  let prevNonWs = "";
+  let prevTwo = "";
   for (let i = startIdx; i < cleanLines.length; i++) {
     const clean = cleanLines[i];
     for (let j = 0; j < clean.length; j++) {
       const ch = clean[j];
-      if (!opened && !afterArrow && parenDepth === 0 && angleDepth === 0 && ch === "=" && clean[j + 1] === ">") {
-        afterArrow = true;
+      const next = clean[j + 1] ?? "";
+      if (!opened && !afterArrow && parenDepth === 0 && angleDepth === 0 && typeBraceDepth === 0 && ch === "=" && next === ">") {
+        if (inReturnType) {
+          const restLine = clean.slice(j + 2).trimStart();
+          const hasSecondBrace = restLine.startsWith("{") && restLine.includes("}") && /\}\s*\{/.test(restLine);
+          if (!hasSecondBrace) {
+            afterArrow = true;
+            inReturnType = false;
+          }
+        } else {
+          afterArrow = true;
+        }
+        prevTwo = "=>";
+        prevNonWs = ">";
         j++;
         continue;
       }
-      if (!opened && !afterArrow && ch === "(") {
+      if (!opened && !afterArrow && typeBraceDepth === 0 && ch === "(") {
         parenDepth++;
-      } else if (!opened && !afterArrow && ch === ")") {
+        sawParen = true;
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
+        continue;
+      }
+      if (!opened && !afterArrow && typeBraceDepth === 0 && ch === ")") {
         if (parenDepth > 0) parenDepth--;
-      } else if (!opened && !afterArrow && parenDepth === 0 && ch === "<") {
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
+        continue;
+      }
+      if (!opened && !afterArrow && parenDepth === 0 && typeBraceDepth === 0 && ch === "<") {
         angleDepth++;
-      } else if (!opened && !afterArrow && parenDepth === 0 && ch === ">" && clean[j - 1] !== "-" && clean[j - 1] !== "=") {
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
+        continue;
+      }
+      if (!opened && !afterArrow && parenDepth === 0 && typeBraceDepth === 0 && ch === ">" && clean[j - 1] !== "-" && clean[j - 1] !== "=") {
         if (angleDepth > 0) angleDepth--;
-      } else if (ch === "{") {
-        // Ignore braces inside parameter lists or generic type arguments before the block body opens.
-        if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
+        continue;
+      }
+      if (!opened && !afterArrow && sawParen && parenDepth === 0 && angleDepth === 0 && typeBraceDepth === 0 && ch === ":" && prevNonWs === ")") {
+        inReturnType = true;
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
+        continue;
+      }
+      if (ch === "{") {
+        if (!opened && (parenDepth > 0 || angleDepth > 0)) {
+          prevTwo = prevNonWs + ch;
+          prevNonWs = ch;
+          continue;
+        }
+        if (!opened && inReturnType) {
+          if (typeBraceDepth > 0 || ":|&<(,".includes(prevNonWs) || prevTwo === "=>") {
+            typeBraceDepth++;
+            prevTwo = prevNonWs + ch;
+            prevNonWs = ch;
+            continue;
+          }
+          inReturnType = false;
+        }
         depth++;
         if (!opened) {
           opened = true;
           openIdx = i;
         }
       } else if (ch === "}") {
-        if (!opened && (parenDepth > 0 || angleDepth > 0)) continue;
+        if (!opened && typeBraceDepth > 0) {
+          typeBraceDepth--;
+          prevTwo = prevNonWs + ch;
+          prevNonWs = ch;
+          continue;
+        }
+        if (!opened && (parenDepth > 0 || angleDepth > 0)) {
+          prevTwo = prevNonWs + ch;
+          prevNonWs = ch;
+          continue;
+        }
         if (opened) depth--;
+      }
+      if (ch !== " " && ch !== "\t" && ch !== "\r") {
+        prevTwo = prevNonWs + ch;
+        prevNonWs = ch;
       }
     }
     if (opened && depth <= 0) return { openIdx, closeIdx: i };
-    if (!opened && parenDepth === 0 && angleDepth === 0 && clean.trimEnd().endsWith(";")) {
+    if (!opened && parenDepth === 0 && angleDepth === 0 && typeBraceDepth === 0 && clean.trimEnd().endsWith(";")) {
       return { openIdx: -1, closeIdx: i };
     }
   }
@@ -611,10 +722,47 @@ function findBlockEndBrace(cleanLines: string[], startIdx: number): number {
   return findBlockRange(cleanLines, startIdx).closeIdx;
 }
 
+function computePythonTripleQuoteMask(lines: string[]): boolean[] {
+  const inTripleLine = new Array<boolean>(lines.length).fill(false);
+  let triple: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    inTripleLine[i] = triple !== null;
+    const raw = i === 0 && lines[0].startsWith("\uFEFF") ? lines[0].slice(1) : lines[i];
+    let q: string | null = null;
+    for (let c = 0; c < raw.length; c++) {
+      const ch = raw[c];
+      if (triple) {
+        if (ch === "\\" && c + 1 < raw.length) { c++; continue; }
+        if (raw.startsWith(triple, c)) {
+          triple = null;
+          c += 2;
+        }
+        continue;
+      }
+      if (q) {
+        if (ch === "\\" && c + 1 < raw.length) { c++; continue; }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "#") break;
+      if (raw.startsWith('"""', c) || raw.startsWith("'''", c)) {
+        triple = raw.slice(c, c + 3);
+        c += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+    }
+  }
+  return inTripleLine;
+}
+
 function parsePythonOutline(lines: string[]): OutlineItem[] {
   const items: OutlineItem[] = [];
+  const inTripleLine = computePythonTripleQuoteMask(lines);
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(\s*)(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+    if (inTripleLine[i]) continue;
+    const line0 = i === 0 && lines[0].startsWith("\uFEFF") ? lines[0].slice(1) : lines[i];
+    const m = line0.match(/^([ \t]*)(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
     if (!m) continue;
     const indent = m[1].length;
     const kw = m[2];
@@ -622,13 +770,23 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
     let openIdx = i;
     let pDepth = 0;
     for (let j = i; j < lines.length; j++) {
-      const l = lines[j];
+      const l = j === 0 && lines[0].startsWith("\uFEFF") ? lines[0].slice(1) : lines[j];
+      let q: string | null = null;
+      let lastCodeCh = "";
       for (let c = 0; c < l.length; c++) {
-        if (l[c] === "#") break;
-        if (l[c] === "(" || l[c] === "[") pDepth++;
-        else if (l[c] === ")" || l[c] === "]") pDepth = Math.max(0, pDepth - 1);
+        const ch = l[c];
+        if (q) {
+          if (ch === "\\" && c + 1 < l.length) { c++; continue; }
+          if (ch === q) q = null;
+          continue;
+        }
+        if (ch === "#") break;
+        if (ch === '"' || ch === "'") { q = ch; continue; }
+        if (ch === "(" || ch === "[" || ch === "{") pDepth++;
+        else if (ch === ")" || ch === "]" || ch === "}") pDepth = Math.max(0, pDepth - 1);
+        if (ch !== " " && ch !== "\t" && ch !== "\r") lastCodeCh = ch;
       }
-      if (pDepth === 0 && /:\s*(?:#.*)?$/.test(l)) {
+      if (pDepth === 0 && lastCodeCh === ":") {
         openIdx = j;
         break;
       }
@@ -636,16 +794,20 @@ function parsePythonOutline(lines: string[]): OutlineItem[] {
     }
     let end = openIdx;
     for (let j = openIdx + 1; j < lines.length; j++) {
+      if (inTripleLine[j]) {
+        end = j;
+        continue;
+      }
       const trimmed = lines[j].trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
-      const curIndent = lines[j].match(/^(\s*)/)![1].length;
+      const curIndent = lines[j].match(/^([ \t]*)/)![1].length;
       if (curIndent <= indent) break;
       end = j;
     }
     items.push({
       name,
       kind: kw === "class" ? "container" : "fn",
-      sig: lines[i].trim().slice(0, 100),
+      sig: line0.trim().slice(0, 100),
       start: i + 1,
       end: end + 1,
       openLine: openIdx + 1,
@@ -865,14 +1027,14 @@ function parseRustImplOwner(cleanLines: string[], startIdx: number): string | nu
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(owner) ? owner : null;
 }
 
-function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
+function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[]): OutlineItem[] {
   const items: OutlineItem[] = [];
   const isRust = ext === ".rs";
   const isC = isCExt(ext);
   const isGo = ext === ".go";
   const isShell = isShellExt(ext);
 
-  const cleanLines = stripLinesForBraces(lines, ext);
+  const cleanLines = preCleanLines ?? stripLinesForBraces(lines, ext);
   let depth = 0;
   let pendingCfgTest = false;
   let testBlockEnd = -1;
@@ -894,7 +1056,7 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
 
     if (depth <= 1 && hasCode) {
       if (isRust) {
-        const m = trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        const m = trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(?:extern\s+"[^"]+"\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/);
         if (m) {
           const kw = m[1];
           matchedName = m[2];
@@ -913,8 +1075,8 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
           matchedName = methodM[2];
           matchedKind = "fn";
         } else {
-          const fnM = trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
-          const typeM = !fnM ? trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/) : null;
+          const fnM = trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\(/);
+          const typeM = !fnM ? trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s+(?:struct|interface)\b/) : null;
           if (fnM) {
             matchedName = fnM[1];
             matchedKind = "fn";
@@ -1031,10 +1193,20 @@ function parseBraceOutline(lines: string[], ext: string): OutlineItem[] {
   return items;
 }
 
-function parseOutline(relPath: string, content: string): OutlineItem[] {
+function parseOutlineWithClean(
+  relPath: string,
+  content: string
+): { items: OutlineItem[]; cleanLines?: string[]; lines: string[]; ext: string } {
   const ext = inferSourceExt(relPath, content);
   const lines = content.split("\n");
-  const items = ext === ".py" ? parsePythonOutline(lines) : parseBraceOutline(lines, ext);
+  let cleanLines: string[] | undefined;
+  let items: OutlineItem[];
+  if (ext === ".py") {
+    items = parsePythonOutline(lines);
+  } else {
+    cleanLines = stripLinesForBraces(lines, ext);
+    items = parseBraceOutline(lines, ext, cleanLines);
+  }
   let currentOwner: OutlineItem | null = null;
   for (const it of items) {
     if (it.indent === 0) {
@@ -1043,16 +1215,21 @@ function parseOutline(relPath: string, content: string): OutlineItem[] {
       it.owner = currentOwner.name;
     }
   }
-  return items;
+  return { items, cleanLines, lines, ext };
+}
+
+function parseOutline(relPath: string, content: string): OutlineItem[] {
+  return parseOutlineWithClean(relPath, content).items;
 }
 
 function resolveSymbolItems(
   relPath: string,
   content: string,
   name: string,
-  allowSubstring: boolean
+  allowSubstring: boolean,
+  preItems?: OutlineItem[]
 ): { items: OutlineItem[]; matches: OutlineItem[]; defaultSep: string; isQualified: boolean } {
-  const items = parseOutline(relPath, content);
+  const items = preItems ?? parseOutline(relPath, content);
   const ext = inferSourceExt(relPath, content);
   const defaultSep = ext === ".rs" || isCExt(ext) ? "::" : ".";
   const trimmedName = name.trim();
@@ -1125,13 +1302,11 @@ function buildSkeleton(
   content: string,
   opts?: { noTests?: boolean; maxStructLines?: number }
 ): string {
-  const ext = inferSourceExt(relPath, content);
+  const { items, cleanLines: parsedClean, lines, ext } = parseOutlineWithClean(relPath, content);
   const isPy = ext === ".py";
   const isHashComment = isPy || isShellExt(ext);
   const noTests = opts?.noTests !== false;
   const maxTypeLines = Math.max(8, opts?.maxStructLines ?? 40);
-  const lines = content.split("\n");
-  const items = parseOutline(relPath, content);
 
   // Build non-overlapping collapse spans: 1-indexed startLine -> { skipTo, replacementLine }
   const collapseMap = new Map<number, { skipTo: number; line: string }>();
@@ -1139,7 +1314,7 @@ function buildSkeleton(
   // 1) Collapse Rust #[cfg(test)] blocks or Vitest inline tests while preserving original line numbers
   if (noTests) {
     if (ext === ".rs") {
-      const cleanLines = stripLinesForBraces(lines, ext);
+      const cleanLines = parsedClean ?? stripLinesForBraces(lines, ext);
       for (let i = 0; i < lines.length; i++) {
         if (/^\s*#\[cfg\(test\)\]/.test(lines[i])) {
           const endIdx = findBlockEndBrace(cleanLines, i);
@@ -1510,12 +1685,12 @@ function buildOutputSections(logs: string[], ret: unknown, cwdState?: Record<str
       if (sub) sections.push(...sub);
       else sections.push({ text: ret, headRatio: 0.35 });
     } else if (isShResult(ret)) {
-      sections.push({ text: compactFormat(ret), headRatio: 0.25 });
+      sections.push({ text: compactFormat(ret, cwdState), headRatio: 0.25 });
     } else if (isGrepHitArray(ret) || ret === null || typeof ret !== "object" || Array.isArray(ret)) {
       sections.push({ text: compactFormat(ret, cwdState), headRatio: 0.4 });
     } else {
       for (const [k, v] of Object.entries(ret as Record<string, unknown>)) {
-        const formatted = compactFormat(v);
+        const formatted = compactFormat(v, cwdState);
         const text = formatted.includes("\n") ? `## ${k}\n${formatted}` : `## ${k}: ${formatted}`;
         sections.push({ text, headRatio: isShResult(v) ? 0.25 : 0.4 });
       }
@@ -1753,8 +1928,8 @@ function buildShResult(
     lines: { value: () => out.split(/\r?\n/).filter((l) => l.length > 0), enumerable: false },
     summary: { value: (maxC?: number) => summarizeShOutput(code, stdoutRaw, stderrRaw, maxC), enumerable: false },
     json: {
-      value: () => {
-        if (code !== 0) {
+      value: (opts?: { allowNonZero?: boolean }) => {
+        if (code !== 0 && !opts?.allowNonZero) {
           const rawErr = (stderrRaw || stdoutRaw).trim();
           const detail = rawErr ? clipDiagnosticPreview(rawErr) : "";
           throw new Error(`sh.json(): command exited with code ${code}${detail ? `: ${detail}` : ""}`);
@@ -1780,6 +1955,16 @@ function buildShResult(
           throw new Error(
             `sh.json(): invalid JSON (${firstErr?.message || String(firstErr)}). stdout: ${clipDiagnosticPreview(trimmed, 420, 160, 240)}`
           );
+        }
+      },
+      enumerable: false,
+    },
+    tryJson: {
+      value: <T = unknown>(fallback?: T): T | undefined => {
+        try {
+          return result.json();
+        } catch {
+          return fallback;
         }
       },
       enumerable: false,
@@ -1964,7 +2149,12 @@ function resolveWorkspaceCwd(workdir?: string): string {
   const cur = process.cwd();
   const idx = cur.indexOf(`${path.sep}.agents${path.sep}`);
   if (idx > 0) return cur.slice(0, idx);
-  if (cur.includes(`${path.sep}.gemini${path.sep}config${path.sep}plugins`)) {
+  const resolvedCur = path.resolve(cur);
+  if (
+    resolvedCur === path.resolve(import.meta.dir) ||
+    resolvedCur.includes(`${path.sep}.gemini${path.sep}config${path.sep}plugins`) ||
+    resolvedCur.includes(`${path.sep}.claude${path.sep}plugins${path.sep}cache`)
+  ) {
     throw new Error("Missing required `cwd` argument. Pass the workspace path from `[Workspace Map] cwd=...`.");
   }
   return cur;
@@ -2011,7 +2201,7 @@ async function readStreamUntilAbort(
 }
 
 function rewriteDynamicImports(code: string): string {
-  if (!code.includes("import")) return code;
+  if (!/\bimport\s*\(/.test(code)) return code;
   let out = "";
   let i = 0;
   let quote: string | null = null;
@@ -2022,6 +2212,7 @@ function rewriteDynamicImports(code: string): string {
   let inRegexClass = false;
   const templateBraceStack: number[] = [];
   let prevNonWs = "";
+  let prevTwo = "";
   let prevWord = "";
 
   const isIdentStart = (c: string) => /[A-Za-z_$]/.test(c);
@@ -2097,6 +2288,12 @@ function rewriteDynamicImports(code: string): string {
     }
     if (inRegex) {
       out += ch;
+      if (ch === "\n" || ch === "\r") {
+        inRegex = false;
+        inRegexClass = false;
+        i++;
+        continue;
+      }
       if (ch === "\\" && i + 1 < code.length) {
         out += next;
         i += 2;
@@ -2106,6 +2303,7 @@ function rewriteDynamicImports(code: string): string {
       else if (ch === "]") inRegexClass = false;
       else if (ch === "/" && !inRegexClass) {
         inRegex = false;
+        prevTwo = prevNonWs + "/";
         prevNonWs = "/";
         prevWord = "";
       }
@@ -2179,10 +2377,12 @@ function rewriteDynamicImports(code: string): string {
       continue;
     }
     if (ch === "/") {
+      const isPostfixIncDec = prevTwo === "++" || prevTwo === "--";
       const canStartRegex =
-        !prevNonWs ||
-        "([{,;:=!&|?+-*%^~<>".includes(prevNonWs) ||
-        JS_REGEX_KEYWORDS.has(prevWord);
+        !isPostfixIncDec &&
+        (!prevNonWs ||
+          "([{,;:=!&|?+-*%^~<>".includes(prevNonWs) ||
+          JS_REGEX_KEYWORDS.has(prevWord));
       if (canStartRegex) {
         inRegex = true;
         inRegexClass = false;
@@ -2233,6 +2433,7 @@ function rewriteDynamicImports(code: string): string {
 
     out += ch;
     if (!/\s/.test(ch)) {
+      prevTwo = prevNonWs + ch;
       prevNonWs = ch;
       prevWord = "";
     }
@@ -2258,7 +2459,13 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
 
   const origCwd = process.cwd();
   const cwdState = getCwdState(host.stateByCwd, cwd);
-  const { code, inputs } = parseInputBlocks(rawCode);
+  let code: string;
+  let inputs: Record<string, string>;
+  try {
+    ({ code, inputs } = parseInputBlocks(rawCode));
+  } catch (err: any) {
+    return { isError: true, text: `Error: ${err?.message || String(err)}` };
+  }
   const logs: string[] = [];
   const changed = new Set<string>();
   const resolveSafe = (rel: string) => path.resolve(cwd, rel);
@@ -2297,7 +2504,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     return baseFetch(input, { ...init, signal: AbortSignal.timeout(timeout) });
   };
 
-  let activeTxSnapshots: Map<string, string | null> | null = null;
+  let activeTxSnapshots: Map<string, Buffer | null> | null = null;
   let activeTxCollect = false;
   let activeTxErrors: string[] = [];
   const MAX_COLLECTED_TX_ERRORS = 8;
@@ -2321,7 +2528,38 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
   }
   function snapshotBeforeMutate(abs: string) {
     if (!activeTxSnapshots || activeTxSnapshots.has(abs)) return;
-    activeTxSnapshots.set(abs, fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : null);
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isFile()) {
+        activeTxSnapshots.set(abs, fs.readFileSync(abs));
+      } else {
+        activeTxSnapshots.set(abs, fs.existsSync(abs) ? fs.readFileSync(abs) : null);
+      }
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") {
+        activeTxSnapshots.set(abs, null);
+        return;
+      }
+      throw err;
+    }
+  }
+  function rollbackSnapshots(snaps: Map<string, Buffer | null>): string {
+    const failed: string[] = [];
+    for (const [abs, prev] of snaps) {
+      try {
+        if (prev === null) {
+          if (fs.existsSync(abs)) fs.unlinkSync(abs);
+        } else {
+          fs.writeFileSync(abs, prev);
+        }
+      } catch (e: any) {
+        failed.push(`${path.relative(cwd, abs)} (${e?.message || String(e)})`);
+      }
+    }
+    if (failed.length > 0) {
+      return `[tx rollback FAILED for ${failed.length}/${snaps.size} file(s): ${failed.join("; ")}]`;
+    }
+    return `[tx rolled back ${snaps.size} file(s)]`;
   }
 
   function readFileOrSuggest(relPath: string, abs: string): string {
@@ -2447,10 +2685,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     readSymbol(relPath: string, nameOrNames: string | string[]): string {
       const content = readFileOrSuggest(relPath, resolveSafe(relPath));
       const lines = content.split("\n");
+      const preItems = parseOutline(relPath, content);
       const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
       const blocks: string[] = [];
       for (const name of names) {
-        const { items, matches, defaultSep, isQualified } = resolveSymbolItems(relPath, content, name, true);
+        const { items, matches, defaultSep, isQualified } = resolveSymbolItems(relPath, content, name, true, preItems);
         if (matches.length === 0) {
           throw new Error(formatSymbolNotFound("readSymbol", relPath, name, items, defaultSep, isQualified));
         }
@@ -2625,12 +2864,15 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           if (chosenStartIdx !== -1) {
             const tIndent = (targetLines[firstNonEmpty].match(/^[\t ]*/) || [""])[0];
             const sIndent = (srcLines[chosenStartIdx + firstNonEmpty].match(/^[\t ]*/) || [""])[0];
-            const reindented = repStr.split("\n").map((line) => {
-              if (line.trim().length === 0) return "";
-              if (tIndent && line.startsWith(tIndent)) return sIndent + line.slice(tIndent.length);
-              if (!tIndent && sIndent) return sIndent + line;
-              return line;
-            });
+            const reindented =
+              repStr === ""
+                ? []
+                : repStr.split("\n").map((line) => {
+                    if (line.trim().length === 0) return "";
+                    if (tIndent && line.startsWith(tIndent)) return sIndent + line.slice(tIndent.length);
+                    if (!tIndent && sIndent) return sIndent + line;
+                    return line;
+                  });
             snapshotBeforeMutate(abs);
             srcLines.splice(chosenStartIdx, targetLines.length, ...reindented);
             fs.writeFileSync(abs, srcLines.join("\n"), "utf8");
@@ -2649,9 +2891,15 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         const offsets: number[] = [];
         const lineNos: number[] = [];
         let idx = 0;
+        let scanPos = 0;
+        let curLine = 1;
         while ((idx = src.indexOf(targetStr, idx)) !== -1) {
+          for (let pos = scanPos; pos < idx; pos++) {
+            if (src.charCodeAt(pos) === 10) curLine++;
+          }
+          scanPos = idx;
           offsets.push(idx);
-          lineNos.push(src.slice(0, idx).split("\n").length);
+          lineNos.push(curLine);
           idx += Math.max(1, targetStr.length);
         }
         if (opts?.near !== undefined) {
@@ -2718,7 +2966,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     },
     async tx<T>(fn: () => T | Promise<T>, opts?: { collectErrors?: boolean }): Promise<T> {
       if (activeTxSnapshots) throw new Error("Nested tx() is not supported.");
-      const snaps = new Map<string, string | null>();
+      const snaps = new Map<string, Buffer | null>();
       const changedBefore = new Set(changed);
       activeTxSnapshots = snaps;
       activeTxCollect = Boolean(opts?.collectErrors);
@@ -2733,15 +2981,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         if (err instanceof ScriptExitSignal && err.code === 0 && activeTxErrors.length === 0) {
           throw err;
         }
-        for (const [abs, prev] of snaps) {
-          try {
-            if (prev === null) {
-              if (fs.existsSync(abs)) fs.unlinkSync(abs);
-            } else {
-              fs.writeFileSync(abs, prev, "utf8");
-            }
-          } catch {}
-        }
+        const rollbackNote = rollbackSnapshots(snaps);
         changed.clear();
         for (const c of changedBefore) changed.add(c);
         const msg =
@@ -2752,7 +2992,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
             ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
             : msg;
-        throw new Error(`${combinedMsg}\n[tx rolled back ${snaps.size} file(s)]`);
+        throw new Error(`${combinedMsg}\n${rollbackNote}`);
       } finally {
         activeTxSnapshots = null;
         activeTxCollect = false;
@@ -2790,8 +3030,47 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }
         return `Applied ${receipts.length} edit(s):\n- ${receipts.join("\n- ")}`;
       };
-      if (activeTxSnapshots) return runBatch();
-      const snaps = new Map<string, string | null>();
+      if (activeTxSnapshots) {
+        // Inside tx(..., { collectErrors: true }), collect all batch errors into the outer tx directly.
+        if (activeTxCollect) {
+          return runBatch();
+        }
+        // Inside default fail-fast tx(), keep applyEdits atomic even if caught by try/catch:
+        // snapshot files locally (while preserving pre-tx snapshots in outer tx) and roll back this batch on error.
+        const outerSnaps = activeTxSnapshots;
+        const batchSnaps = new Map<string, Buffer | null>();
+        const changedBeforeBatch = new Set(changed);
+        const prevCollect = activeTxCollect;
+        const prevErrors = activeTxErrors;
+        activeTxSnapshots = batchSnaps;
+        activeTxCollect = true;
+        activeTxErrors = [];
+        try {
+          const res = runBatch();
+          if (activeTxErrors.length > 0) {
+            throw new Error(formatCollectedTxErrors(activeTxErrors));
+          }
+          for (const [abs, prev] of batchSnaps) {
+            if (!outerSnaps.has(abs)) outerSnaps.set(abs, prev);
+          }
+          return res;
+        } catch (err: any) {
+          const rollbackNote = rollbackSnapshots(batchSnaps);
+          changed.clear();
+          for (const c of changedBeforeBatch) changed.add(c);
+          const msg = err?.message || String(err);
+          const combinedMsg =
+            activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
+              ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
+              : msg;
+          throw new Error(`${combinedMsg}\n${rollbackNote}`);
+        } finally {
+          activeTxSnapshots = outerSnaps;
+          activeTxCollect = prevCollect;
+          activeTxErrors = prevErrors;
+        }
+      }
+      const snaps = new Map<string, Buffer | null>();
       const changedBefore = new Set(changed);
       activeTxSnapshots = snaps;
       activeTxCollect = true;
@@ -2803,15 +3082,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         }
         return res;
       } catch (err: any) {
-        for (const [abs, prev] of snaps) {
-          try {
-            if (prev === null) {
-              if (fs.existsSync(abs)) fs.unlinkSync(abs);
-            } else {
-              fs.writeFileSync(abs, prev, "utf8");
-            }
-          } catch {}
-        }
+        const rollbackNote = rollbackSnapshots(snaps);
         changed.clear();
         for (const c of changedBefore) changed.add(c);
         const msg = err?.message || String(err);
@@ -2819,7 +3090,7 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           activeTxErrors.length > 0 && !msg.startsWith("tx() collected ")
             ? `${formatCollectedTxErrors(activeTxErrors)}\n\nThen threw: ${msg}`
             : msg;
-        throw new Error(`${combinedMsg}\n[tx rolled back ${snaps.size} file(s)]`);
+        throw new Error(`${combinedMsg}\n${rollbackNote}`);
       } finally {
         activeTxSnapshots = null;
         activeTxCollect = false;
@@ -2828,12 +3099,60 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     },
     glob(pattern: string): string[] {
       const g = new Bun.Glob(pattern);
-      const out: string[] = [];
-      for (const f of g.scanSync({ cwd, onlyFiles: true })) {
-        if (f.startsWith(".git/") || f.startsWith("node_modules/") || f.startsWith(".agents/")) continue;
-        out.push(f);
+      const isSpecialPath =
+        pattern.startsWith(".") ||
+        pattern.startsWith("/") ||
+        pattern.includes("/.");
+      const runBunGlob = () => {
+        const out: string[] = [];
+        for (const f of g.scanSync({ cwd, onlyFiles: true })) {
+          if (
+            (!pattern.startsWith(".git/") && f.startsWith(".git/")) ||
+            (!pattern.startsWith("node_modules/") && f.startsWith("node_modules/")) ||
+            (!pattern.startsWith(".agents/") && f.startsWith(".agents/"))
+          ) {
+            continue;
+          }
+          out.push(f);
+        }
+        return out.sort();
+      };
+      if (isSpecialPath) return runBunGlob();
+      // Fast path: rg --files without positive --glob strictly honors .gitignore and skips 20GB+ target/ trees
+      const r = spawnSync("rg", ["--files", "--glob", "!.git/*", "--glob", "!.agents/*"], {
+        cwd,
+        encoding: "utf8",
+        timeout: Math.min(15_000, remainingMs()),
+        killSignal: "SIGKILL",
+        maxBuffer: 20 * 1024 * 1024,
+      });
+      if (!r.error && (r.status === 0 || r.status === 1)) {
+        const lines = (r.stdout || "").split("\n").filter(Boolean);
+        const matched = lines.filter((f) => g.match(f)).sort();
+        // If user explicitly targeted an existing gitignored dir (e.g. "dist/**/*.js" or "{src,dist}/*"),
+        // fall back to Bun.Glob when any targeted top-level dir exists on disk but had 0 rg matches.
+        const firstSeg = pattern.split("/")[0];
+        let explicitDirs: string[] = [];
+        if (firstSeg) {
+          const braceMatch = firstSeg.match(/^\{([^{}]+)\}$/);
+          if (braceMatch) {
+            explicitDirs = braceMatch[1].split(",").map((s) => s.trim()).filter((s) => s && !/[*?[\]]/.test(s));
+          } else if (!/[*?[\]{}]/.test(firstSeg)) {
+            explicitDirs = [firstSeg];
+          }
+        }
+        if (explicitDirs.length > 0) {
+          for (const d of explicitDirs) {
+            const prefix = d + "/";
+            const hasRgHit = matched.some((f) => f === d || f.startsWith(prefix));
+            if (!hasRgHit && fs.existsSync(path.join(cwd, d))) {
+              return runBunGlob();
+            }
+          }
+        }
+        return matched;
       }
-      return out.sort();
+      return runBunGlob();
     },
     grep(
       pattern: string | RegExp,
@@ -2861,7 +3180,10 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 10 * 1024 * 1024 });
         };
         let r = runRg([]);
-        if (r.status === 2 && !isRe) r = runRg(["-F"]);
+        if (r.error && !((r.error as any).code === "ENOBUFS" && gOpts?.maxMatches && r.stdout)) {
+          throw new Error(`grep(): rg failed: ${r.error.message}`);
+        }
+        if (r.status === 2 && !isRe && /regex parse error/i.test(r.stderr || "")) r = runRg(["-F"]);
         const files = (r.stdout || "").split("\n").filter(Boolean).sort();
         return gOpts.maxMatches ? files.slice(0, gOpts.maxMatches) : files;
       }
@@ -2876,7 +3198,10 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
         return spawnSync("rg", args, { cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 10 * 1024 * 1024 });
       };
       let r = runRg([]);
-      if (r.status === 2 && !isRe) {
+      if (r.error && !((r.error as any).code === "ENOBUFS" && gOpts?.maxMatches && r.stdout)) {
+        throw new Error(`grep(): rg failed: ${r.error.message}`);
+      }
+      if (r.status === 2 && !isRe && /regex parse error/i.test(r.stderr || "")) {
         r = runRg(["-F"]);
       }
       const hits: GrepHit[] = [];
@@ -3345,6 +3670,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
             `${msg}\n[Tip: Use dynamic await import("./path") or require("./path") instead of static import statements.]`
           );
         }
+        if (/Unexpected token '<<'/.test(msg)) {
+          throw new SyntaxError(
+            `${msg}\n[Tip: // @input: name <<'EOF' must be a standalone comment line (not inside a JS statement), closed by an unindented EOF on its own line.]`
+          );
+        }
         if (/(?:Unexpected (?:identifier|token|string)|No identifiers allowed directly after numeric literal)/i.test(msg) && code.includes("`")) {
           throw new SyntaxError(
             `${msg}\n[Tip: If editing code/docs containing backticks (\`...\`) or \${...} inside a JS template literal, move the raw block to // @input: name <<'EOF' ... EOF and pass inputs.name.]`
@@ -3360,14 +3690,16 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
           scriptAbort.abort();
           reject(
             new Error(
-              `Script exceeded ${SCRIPT_DEADLINE_MS / 1000}s safety limit (below 180s MCP timeout). Use native run_command or bg()/bgRead() for long builds/deploys.`
+              `Script exceeded ${SCRIPT_DEADLINE_MS / 1000}s safety limit (below 180s MCP timeout). Use your host's background shell tool or bg()/bgRead() for long builds/deploys.`
             )
           );
         }, SCRIPT_DEADLINE_MS);
       }),
     ]);
     flushStreamBufs();
-    if (ret !== undefined) cwdState._ret = ret;
+    if (ret !== undefined) {
+      cwdState._ret = typeof ret === "string" && ret.length > MAX_LAST_SPILL_CHARS ? ret.slice(0, MAX_LAST_SPILL_CHARS) : ret;
+    }
     if (!host.skipStatePrune) pruneCwdState(cwdState);
     const footer = changed.size > 0 ? `[Changed files: ${[...changed].sort().join(", ")}]` : "";
     const text = formatFinalOutput(logs, ret, footer, MAX_TOTAL_CHARS, cwdState);
@@ -3392,7 +3724,11 @@ export async function runCode(rawCode: string, workdir: string | undefined, host
     if (logs.length > 0) parts.push("Logs before error:\n" + logs.join("\n"));
     parts.push(`Error: ${err?.stack || err?.message || String(err)}`);
     if (changed.size > 0) parts.push(`[Changed files before error: ${[...changed].sort().join(", ")}]`);
-    return { isError: true, text: boundUtf8Bytes(headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState), MAX_TOTAL_CHARS) };
+    return {
+      isError: true,
+      text: boundUtf8Bytes(headTail(parts.join("\n"), MAX_TOTAL_CHARS, 0.35, true, cwdState), MAX_TOTAL_CHARS),
+      ...(scriptAbort.signal.aborted ? { timedOut: true } : {}),
+    };
   } finally {
     (process.stdout as any).write = origStdoutWrite;
     (process.stderr as any).write = origStderrWrite;
