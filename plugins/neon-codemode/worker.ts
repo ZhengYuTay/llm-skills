@@ -366,7 +366,16 @@ getRunner()
         },
         defineProperty(target, prop, descriptor) {
           if (typeof prop === "string") {
-            unmaterializedKeys.delete(prop);
+            if (
+              unmaterializedKeys.has(prop) &&
+              !("value" in descriptor) &&
+              !("get" in descriptor) &&
+              !("set" in descriptor)
+            ) {
+              materializeForCall(prop);
+            } else {
+              unmaterializedKeys.delete(prop);
+            }
             if (!callEnded) {
               dirtyKeys.add(prop);
               touchedKeys.add(prop);

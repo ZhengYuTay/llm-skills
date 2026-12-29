@@ -79,6 +79,35 @@ describe("neon-codemode runner", () => {
     fs.writeFileSync(path.join(tmp, "cli-tool"), "#!/usr/bin/env bash\nhelper() {\n  cat <<'EOF'\n  { unbalanced\nEOF\n  echo ok\n}\n");
     const shOut = await runOk(`return outline("cli-tool");`);
     expect(shOut).toContain("helper");
+
+    // GNU/BSD-style C multi-line return type + forward declaration exclusion
+    fs.writeFileSync(
+      path.join(tmp, "topo.c"),
+      [
+        "/* forward declaration must not be listed */",
+        "static int",
+        "forward_only(int x,",
+        "             int y);",
+        "",
+        "fd_topo_t *",
+        "fd_topob_new( void * mem,",
+        "              char const * app_name ) {",
+        "  return mem;",
+        "}",
+        "",
+        "static inline ulong",
+        "fd_topob_tile_uses( fd_topo_t * topo ) {",
+        "  return 1;",
+        "}",
+      ].join("\n")
+    );
+    const cOut = await runOk(`return outline("topo.c");`);
+    expect(cOut).toContain("fd_topob_new");
+    expect(cOut).toContain("fd_topob_tile_uses");
+    expect(cOut).not.toContain("forward_only");
+    const cSym = await runOk(`return readSymbol("topo.c", "fd_topob_new");`);
+    expect(cSym).toContain("fd_topo_t *");
+    expect(cSym).toContain("return mem;");
   });
 
   test("parseInputBlocks supports CRLF and throws cleanly on unclosed delimiters", async () => {

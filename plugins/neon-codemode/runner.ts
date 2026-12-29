@@ -1027,6 +1027,34 @@ function parseRustImplOwner(cleanLines: string[], startIdx: number): string | nu
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(owner) ? owner : null;
 }
 
+function isCFunctionDef(cleanLines: string[], startIdx: number, openParenCol: number): boolean {
+  let parenDepth = 0;
+  let seenOpen = false;
+  const maxScan = Math.min(cleanLines.length, startIdx + 25);
+  for (let r = startIdx; r < maxScan; r++) {
+    const line = cleanLines[r];
+    const colStart = r === startIdx ? openParenCol : 0;
+    for (let c = colStart; c < line.length; c++) {
+      const ch = line[c];
+      if (!seenOpen) {
+        if (ch === "(") {
+          seenOpen = true;
+          parenDepth = 1;
+        }
+        continue;
+      }
+      if (parenDepth > 0) {
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") parenDepth--;
+        continue;
+      }
+      if (ch === "{") return true;
+      if (ch === ";") return false;
+    }
+  }
+  return false;
+}
+
 function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[]): OutlineItem[] {
   const items: OutlineItem[] = [];
   const isRust = ext === ".rs";
@@ -1052,6 +1080,8 @@ function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[
     let matchedName: string | null = null;
     let matchedOwner: string | undefined;
     let matchedKind: "fn" | "type" | "container" = "fn";
+    let matchedStartIdx = i;
+    let matchedSig = trimmed;
     const isTestDecl = pendingCfgTest || i <= testBlockEnd;
 
     if (depth <= 1 && hasCode) {
@@ -1086,11 +1116,12 @@ function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[
           }
         }
       } else if (isC) {
+        const cKwRe = /^(if|for|while|switch|return|else|sizeof|typeof|alignof|_Static_assert|__attribute__|#)\b/;
         const cppQual =
           depth === 0
             ? trimmed.match(/^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|struct\s+|virtual\s+)*[A-Za-z_][A-Za-z0-9_*&:\s<>]+\b([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/)
             : null;
-        if (cppQual && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
+        if (cppQual && !cKwRe.test(trimmed) && isCFunctionDef(cleanLines, i, clean.indexOf("("))) {
           matchedOwner = cppQual[1];
           matchedName = cppQual[2];
           matchedKind = "fn";
@@ -1103,9 +1134,34 @@ function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[
           if (typeM) {
             matchedName = typeM[2];
             matchedKind = typeM[1] === "class" ? "container" : "type";
-          } else if (fnM && !/^(if|for|while|switch|return|else)\b/.test(trimmed)) {
+          } else if (fnM && !cKwRe.test(trimmed) && isCFunctionDef(cleanLines, i, clean.indexOf("("))) {
             matchedName = fnM[1];
             matchedKind = "fn";
+          } else if (!typeM && depth === 0 && !raw.startsWith(" ") && !raw.startsWith("\t") && !cKwRe.test(trimmed)) {
+            // GNU / BSD / Linux-kernel C/C++ style: return type on previous line, name(params) { at col 0
+            const gnuCpp = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/);
+            const gnuFn = !gnuCpp ? trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$/) : null;
+            if ((gnuCpp || gnuFn) && isCFunctionDef(cleanLines, i, clean.indexOf("("))) {
+              let prevIdx = i - 1;
+              while (prevIdx >= 0 && !cleanLines[prevIdx].trim()) prevIdx--;
+              const prevClean = prevIdx >= 0 ? cleanLines[prevIdx].trim() : "";
+              if (
+                prevClean &&
+                !prevClean.startsWith("#") &&
+                !/[;{},\\]$/.test(prevClean) &&
+                /^[A-Za-z_]/.test(prevClean)
+              ) {
+                if (gnuCpp) {
+                  matchedOwner = gnuCpp[1];
+                  matchedName = gnuCpp[2];
+                } else if (gnuFn) {
+                  matchedName = gnuFn[1];
+                }
+                matchedKind = "fn";
+                matchedStartIdx = prevIdx;
+                matchedSig = `${lines[prevIdx].trim()} ${trimmed}`;
+              }
+            }
           }
         }
       } else if (isShell) {
@@ -1174,8 +1230,8 @@ function parseBraceOutline(lines: string[], ext: string, preCleanLines?: string[
         name: matchedName,
         ...(matchedOwner ? { owner: matchedOwner } : {}),
         kind: matchedKind,
-        sig: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
-        start: i + 1,
+        sig: matchedSig.replace(/\s*\{\s*$/, "").slice(0, 100),
+        start: matchedStartIdx + 1,
         end: endIdx + 1,
         ...(range.openIdx >= 0 ? { openLine: range.openIdx + 1 } : {}),
         indent: depth > 0 ? 1 : 0,

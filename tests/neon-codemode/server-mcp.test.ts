@@ -57,7 +57,8 @@ describe("neon-codemode MCP server & worker pool", () => {
     try {
       const init = await srv.rpc("initialize", { protocolVersion: "2024-11-05" });
       expect(init.result.serverInfo.name).toBe("neon-codemode");
-      expect(init.result.serverInfo.version).toBe("1.2.0");
+      const expectedVersion = JSON.parse(fs.readFileSync(path.join(path.dirname(SERVER_PATH), "plugin.json"), "utf8")).version;
+      expect(init.result.serverInfo.version).toBe(expectedVersion);
       expect(init.result.instructions).toContain("execute");
 
       const tools = await srv.rpc("tools/list");
@@ -311,6 +312,11 @@ describe("neon-codemode MCP server & worker pool", () => {
       const dpOther = await exec(tmpA, "return String(state.dp);");
       await holdDp;
       expect(dpOther.text).toBe("42");
+
+      // Opus R4 NB1: partial Object.defineProperty(state, 'o', { enumerable: false }) on unread object key preserves value
+      await exec(tmpA, "state.nb1 = { keep: 123 }; return 1;");
+      await exec(tmpA, "Object.defineProperty(state, 'nb1', { enumerable: false }); return 1;");
+      expect((await exec(tmpA, "return JSON.stringify(state.nb1);")).text).toBe('{"keep":123}');
     } finally {
       await srv.close();
       fs.rmSync(tmpA, { recursive: true, force: true });

@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const WORKER_PATH = path.join(import.meta.dir, "worker.ts");
 const MAX_POOL_WORKERS = 12;
 const MAX_STATE_CWDS = 24;
@@ -11,7 +11,9 @@ const IDLE_REAP_MS = 180_000;
 const WORKER_READY_TIMEOUT_MS = 15_000;
 const HARD_WATCHDOG_MS = 160_000;
 const SPILL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const SPILL_MAX_FILES = 500;
+const SPILL_MIN_KEEP_AGE_MS = 2 * 60 * 60 * 1000; // Never prune <2h-old active spill logs unless emergency cap hits
+const SPILL_MAX_FILES = 2000;
+const SPILL_EMERGENCY_MAX_FILES = 5000;
 const BG_CALL_RE = /(?:^|[^\w.$]|\.\.\.)(?:bg|bgRead|bgKill)\s*\(/;
 
 function usesBgApi(code: string): boolean {
@@ -166,10 +168,13 @@ function sweepSpillDir() {
     }
     if (logs.length > SPILL_MAX_FILES) {
       logs.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      const excess = logs.length - SPILL_MAX_FILES;
-      for (let i = 0; i < excess; i++) {
+      let remaining = logs.length;
+      for (let i = 0; i < logs.length && remaining > SPILL_MAX_FILES; i++) {
+        const ageMs = now - logs[i].mtimeMs;
+        if (ageMs < SPILL_MIN_KEEP_AGE_MS && remaining <= SPILL_EMERGENCY_MAX_FILES) break;
         try {
           fs.unlinkSync(logs[i].full);
+          remaining--;
         } catch {}
       }
     }
